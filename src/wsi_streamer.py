@@ -17,6 +17,7 @@ import os
 import re
 import struct
 import time
+import warnings
 import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,9 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
 # TIFF Data Type sizes in bytes
 TIFF_TYPES: Dict[int, Tuple[int, str]] = {
@@ -198,6 +202,8 @@ def _detect_tiff_vendor_and_mpp(ifds: List[Dict], path: Path) -> Tuple[str, floa
             return "Hologic Genius Digital Diagnostics (.tif)", 0.25
         if "<ome" in desc.lower() or ext in (".ome.tif", ".ome.tiff"):
             return "OME-TIFF Volumetric Scanner", 0.25
+        if ext == ".avs":
+            return "Argos Volumetric Z-Stack Scanner (.avs)", 0.25
 
     return "Standard / Research Multi-Plane TIFF", 0.25
 
@@ -215,6 +221,7 @@ class StreamingTiffWSIReader:
         self.default_dz_um = default_dz_um
         self.ifds = self._parse_all_ifds()
         self.vendor_name, self.mpp_um = _detect_tiff_vendor_and_mpp(self.ifds, self.path)
+        self.pyramid_ifds: List[Dict] = []
         self.z_ifds = self._select_and_sort_primary_z_planes(self.ifds)
 
         if not self.z_ifds:
@@ -231,8 +238,9 @@ class StreamingTiffWSIReader:
         else:
             self.dz_um = default_dz_um
 
-        # O(1) OrderedDict LRU cache (up to 400 chunks ~75 MB) + persistent thread pool for parallel JPEG tile decode
+        # Strict 48 MB byte-budgeted OrderedDict LRU cache + persistent thread pool for parallel JPEG tile decode
         self._chunk_cache: OrderedDict[Tuple[int, int], np.ndarray] = OrderedDict()
+        self._chunk_cache_bytes: int = 0
         self._u16_shift: Optional[int] = None
         self._decode_pool = ThreadPoolExecutor(max_workers=max(1, min(16, os.cpu_count() or 8)))
 
@@ -240,6 +248,8 @@ class StreamingTiffWSIReader:
         if hasattr(self, "_decode_pool") and self._decode_pool is not None:
             self._decode_pool.shutdown(wait=False)
             self._decode_pool = None
+        self._chunk_cache.clear()
+        self._chunk_cache_bytes = 0
         if self._fp and not self._fp.closed:
             self._fp.close()
 
@@ -269,9 +279,17 @@ class StreamingTiffWSIReader:
             raise ValueError(f"Not a TIFF/SVS/NDPI file: magic={endian_tag!r}")
 
         (version,) = struct.unpack(endian + "H", hdr[2:4])
+        is_ndpi64 = False
         if version == 42:
             is_big = False
-            (next_ifd,) = struct.unpack(endian + "I", hdr[4:8])
+            hdr64 = self._read_exact(0, min(64, self.file_size))
+            if len(hdr64) >= 24 and b"Hamamatsu" in hdr64:
+                # Genuine Hamamatsu NDPI uses v42 Classic TIFF with 8-byte IFD pointers & trailing 32-bit high-offset arrays!
+                is_ndpi64 = True
+                lo32, hi32 = struct.unpack(endian + "II", hdr64[4:12])
+                next_ifd = lo32 | (hi32 << 32)
+            else:
+                (next_ifd,) = struct.unpack(endian + "I", hdr[4:8])
         elif version == 43:
             is_big = True
             hdr16 = self._read_exact(0, 16)
@@ -288,11 +306,21 @@ class StreamingTiffWSIReader:
                 break
             visited.add(next_ifd)
 
+            hi_ext = None
             if is_big:
                 (n_entries,) = struct.unpack(endian + "Q", self._read_exact(next_ifd, 8))
                 entries_raw = self._read_exact(next_ifd + 8, n_entries * 20)
                 (next_ifd_ptr,) = struct.unpack(endian + "Q", self._read_exact(next_ifd + 8 + n_entries * 20, 8))
                 entry_len, inline_max = 20, 8
+            elif is_ndpi64:
+                (n_entries,) = struct.unpack(endian + "H", self._read_exact(next_ifd, 2))
+                entries_raw = self._read_exact(next_ifd + 2, n_entries * 12)
+                nlo, nhi = struct.unpack(endian + "II", self._read_exact(next_ifd + 2 + n_entries * 12, 8))
+                next_ifd_ptr = nlo | (nhi << 32)
+                ext_pos = next_ifd + 2 + n_entries * 12 + 8
+                if ext_pos + n_entries * 4 <= self.file_size:
+                    hi_ext = struct.unpack(endian + f"{n_entries}I", self._read_exact(ext_pos, n_entries * 4))
+                entry_len, inline_max = 12, 4
             else:
                 (n_entries,) = struct.unpack(endian + "H", self._read_exact(next_ifd, 2))
                 entries_raw = self._read_exact(next_ifd + 2, n_entries * 12)
@@ -313,11 +341,13 @@ class StreamingTiffWSIReader:
                     continue
                 unit_sz, fmt_ch = TIFF_TYPES[dtype]
                 total_sz = unit_sz * count
+                hi_w = int(hi_ext[i]) if hi_ext is not None else 0
                 if total_sz <= inline_max:
                     raw_val = val_bytes[:total_sz]
                 else:
                     (val_off,) = struct.unpack(endian + ("Q" if is_big else "I"), val_bytes)
-                    # Defer reading huge Strip/Tile arrays only if needed? Even 100k tiles is 800 KB, fast!
+                    if hi_w:
+                        val_off |= hi_w << 32
                     raw_val = self._read_exact(val_off, total_sz)
 
                 if dtype == 2:  # ASCII
@@ -330,7 +360,10 @@ class StreamingTiffWSIReader:
                     tags[tag_id] = vals[0] if count == 1 else vals
                 else:
                     vals = struct.unpack(endian + (fmt_ch * count), raw_val)
-                    tags[tag_id] = vals[0] if count == 1 else list(vals)
+                    if total_sz <= inline_max and dtype == 4 and count == 1 and hi_w:
+                        tags[tag_id] = int(vals[0]) | (hi_w << 32)
+                    else:
+                        tags[tag_id] = vals[0] if count == 1 else list(vals)
 
             ifds.append(tags)
             next_ifd = next_ifd_ptr
@@ -365,16 +398,56 @@ class StreamingTiffWSIReader:
             # 3. Aperio / Ventana / Generic PHI & auxiliary non-WSI IFDs -> DROP!
             if any(k in desc for k in ("label", "macro", "barcode", "thumbnail", "probability_image")):
                 continue
-            if (subfile & 0x1) != 0 and len(ifds) > 1:
-                continue
-            valid.append((idx, w, h, t))
+            valid.append((idx, w, h, subfile, t))
 
         if not valid:
             return []
 
-        max_area = max(w * h for _, w, h, _ in valid)
+        # Primary Level-0 Z-planes are the full-resolution optical layers (`(subfile & 1) == 0` or largest area)
+        non_reduced = [(idx, w, h, sf, t) for (idx, w, h, sf, t) in valid if (sf & 0x1) == 0]
+        base_pool = non_reduced if non_reduced else valid
+        max_area = max(w * h for _, w, h, _, _ in base_pool)
+        ref_idx, ref_w, ref_h, _, _ = max(base_pool, key=lambda x: x[1] * x[2])
+        ref_aspect = ref_w / max(1.0, float(ref_h))
+
+        # Retain non-PHI hardware mipmap pyramid IFDs (`256 <= w <= 8192`, matching Level-0 aspect ratio within 4%)
+        # so whole-slide overview generation on 100+ GB slides runs in ~15 ms instead of re-reading Level-0!
+        self.pyramid_ifds = []
+        for idx, w, h, _sf, t in valid:
+            if w * h < 0.85 * max_area and 256 <= w <= 8192 and 256 <= h <= 8192:
+                asp = w / max(1.0, float(h))
+                if abs(asp - ref_aspect) / max(ref_aspect, 1e-6) <= 0.04:
+                    is_tiled_p = (324 in t) and (325 in t)
+                    offs_p = t[324] if is_tiled_p else t.get(273, [])
+                    cnts_p = t[325] if is_tiled_p else t.get(279, [])
+                    if not isinstance(offs_p, list):
+                        offs_p = [int(offs_p)]
+                    if not isinstance(cnts_p, list):
+                        cnts_p = [int(cnts_p)]
+                    jt_p = t.get(347, None)
+                    self.pyramid_ifds.append({
+                        "ifd_idx": idx,
+                        "width": w,
+                        "height": h,
+                        "photometric": int(t.get(262, 6) if not isinstance(t.get(262, 6), list) else t[262][0]),
+                        "compression": int(t.get(259, 1)),
+                        "samples_per_pixel": int(t.get(277, 3) if not isinstance(t.get(277, 3), list) else t[277][0]),
+                        "bits_per_sample": int(t.get(258, 8) if not isinstance(t.get(258, 8), list) else t[258][0]),
+                        "is_tiled": is_tiled_p,
+                        "tile_w": int(t.get(322, w)),
+                        "tile_h": int(t.get(323, int(t.get(278, h)))),
+                        "offsets": offs_p,
+                        "byte_counts": cnts_p,
+                        "jpeg_tables": jt_p,
+                        "jpeg_prefix": (
+                            (jt_p[:-2] if jt_p.endswith(b"\xff\xd9") else jt_p)
+                            if (isinstance(jt_p, (bytes, bytearray)) and len(jt_p) >= 4)
+                            else None
+                        ),
+                    })
+
         planes = []
-        for idx, w, h, t in valid:
+        for idx, w, h, sf, t in base_pool:
             if w * h < 0.95 * max_area:
                 continue
 
@@ -420,6 +493,7 @@ class StreamingTiffWSIReader:
                         "ifd_idx": idx,
                         "width": w,
                         "height": h,
+                        "photometric": int(t.get(262, 6) if not isinstance(t.get(262, 6), list) else t[262][0]),
                         "compression": int(t.get(259, 1)),
                         "samples_per_pixel": int(t.get(277, 3) if not isinstance(t.get(277, 3), list) else t[277][0]),
                         "bits_per_sample": int(t.get(258, 8) if not isinstance(t.get(258, 8), list) else t[258][0]),
@@ -441,11 +515,14 @@ class StreamingTiffWSIReader:
 
             z_um, explicit_z = _parse_z_um_from_tags(t, len(planes), self.default_dz_um)
             jt_raw = t.get(347, None)
+            comp_id = int(t.get(259, 1))
+            ndpi_mcu = self._parse_ndpi_mcu_info(t, w, h, offs, cnts) if (not is_tiled and comp_id in (6, 7) and 65426 in t and len(offs) == 1) else None
             planes.append({
                 "ifd_idx": idx,
                 "width": w,
                 "height": h,
-                "compression": int(t.get(259, 1)),
+                "photometric": int(t.get(262, 6) if not isinstance(t.get(262, 6), list) else t[262][0]),
+                "compression": comp_id,
                 "samples_per_pixel": int(t.get(277, 3) if not isinstance(t.get(277, 3), list) else t[277][0]),
                 "bits_per_sample": int(t.get(258, 8) if not isinstance(t.get(258, 8), list) else t[258][0]),
                 "is_tiled": is_tiled,
@@ -459,6 +536,7 @@ class StreamingTiffWSIReader:
                     if (isinstance(jt_raw, (bytes, bytearray)) and len(jt_raw) >= 4)
                     else None
                 ),
+                "ndpi_mcu": ndpi_mcu,
                 "z_um": z_um,
                 "explicit_z": explicit_z,
             })
@@ -466,6 +544,117 @@ class StreamingTiffWSIReader:
         if any(p["explicit_z"] for p in planes):
             planes.sort(key=lambda p: p["z_um"])
         return planes
+
+    def _parse_ndpi_mcu_info(self, t: Dict, w: int, h: int, offs: List[int], cnts: List[int]) -> Optional[Dict]:
+        """
+        Parse Hamamatsu `.ndpi` `Tag 65426` (`McuStarts`) + `SOF0` / `DRI` header so 100,000x100,000 single-strip
+        `.ndpi` planes can be randomly accessed out-of-core in <2 MB virtual restart-marker tiles with zero OpenSlide DLL!
+        """
+        raw_starts = t.get(65426)
+        if not isinstance(raw_starts, list) or len(raw_starts) < 2:
+            return None
+        stream_off = int(offs[0])
+        stream_len = int(cnts[0])
+        hdr_probe = self._read_exact(stream_off, min(8192, stream_len))
+
+        pos = 2
+        sof_pos = dri_pos = sos_end = None
+        while pos < len(hdr_probe) - 4:
+            if hdr_probe[pos] == 0xFF and hdr_probe[pos + 1] not in (0x00, 0xFF):
+                m = hdr_probe[pos + 1]
+                if m in (0xD8, 0xD9) or (0xD0 <= m <= 0xD7):
+                    pos += 2
+                    continue
+                slen = struct.unpack(">H", hdr_probe[pos + 2 : pos + 4])[0]
+                if m in (0xC0, 0xC1, 0xC2):
+                    sof_pos = pos
+                elif m == 0xDD:
+                    dri_pos = pos
+                elif m == 0xDA:
+                    sos_end = pos + 2 + slen
+                    break
+                pos += 2 + slen
+            else:
+                pos += 1
+
+        if sof_pos is None or sos_end is None:
+            return None
+
+        samp_byte = hdr_probe[sof_pos + 11]
+        mcu_w = 8 * max(1, samp_byte >> 4)
+        mcu_h = 8 * max(1, samp_byte & 0x0F)
+        dri = struct.unpack(">H", hdr_probe[dri_pos + 4 : dri_pos + 6])[0] if dri_pos is not None else ((w + mcu_w - 1) // mcu_w)
+        rib_w = max(mcu_w, dri * mcu_w)
+        ribs_per_row = (w + rib_w - 1) // rib_w
+        total_mcu_rows = (h + mcu_h - 1) // mcu_h
+        if ribs_per_row * total_mcu_rows > len(raw_starts):
+            return None
+
+        # Promote 32-bit McuStarts to monotonic 64-bit offsets (handles >4 GiB Classic-TIFF .ndpi wraparound!)
+        starts_i64 = np.asarray(raw_starts, dtype=np.int64)
+        diffs = np.diff(starts_i64)
+        if np.any(diffs < 0):
+            wraps = np.concatenate(([0], np.cumsum(diffs < 0, dtype=np.int64))) * (1 << 32)
+            starts_i64 = starts_i64 + wraps
+
+        blk_mcus_y = max(1, 256 // mcu_h)  # 256 px virtual tile height -> ~1.5 MB decoded RGB per virtual tile
+        return {
+            "hdr_bytes": bytes(hdr_probe[:sos_end]),
+            "sof_pos": sof_pos,
+            "mcu_w": mcu_w,
+            "mcu_h": mcu_h,
+            "rib_w": rib_w,
+            "ribs_per_row": ribs_per_row,
+            "total_mcu_rows": total_mcu_rows,
+            "blk_mcus_y": blk_mcus_y,
+            "blk_h_px": blk_mcus_y * mcu_h,
+            "starts": starts_i64,
+            "stream_off": stream_off,
+            "stream_len": stream_len,
+        }
+
+    def _read_ndpi_virtual_tile_jpeg(self, nm: Dict, blk_r: int, col_rib: int) -> Tuple[bytes, int, int]:
+        """Splice `blk_mcus_y` restart-marker intervals at column `col_rib` into a self-contained JPEG stream."""
+        mr0 = blk_r * nm["blk_mcus_y"]
+        mr1 = min(nm["total_mcu_rows"], mr0 + nm["blk_mcus_y"])
+        n_rows = mr1 - mr0
+        rib_w = nm["rib_w"]
+        rpr = nm["ribs_per_row"]
+        starts = nm["starts"]
+        stream_off = nm["stream_off"]
+        stream_len = nm["stream_len"]
+        n_tot = len(starts)
+
+        first_idx = mr0 * rpr + col_rib
+        last_idx = (mr1 - 1) * rpr + col_rib
+        s_first = int(starts[first_idx])
+        e_last = int(starts[last_idx + 1] - 2) if (last_idx + 1 < n_tot) else (stream_len - 2)
+
+        patched_hdr = bytearray(nm["hdr_bytes"])
+        struct.pack_into(">HH", patched_hdr, nm["sof_pos"] + 5, n_rows * nm["mcu_h"], rib_w)
+        out_jpg = bytearray(patched_hdr)
+
+        # Single coalesced read if row span <= 6 MB, else targeted per-ribbon reads
+        if (e_last - s_first) <= 6 * 1024 * 1024:
+            span_buf = memoryview(self._read_exact(stream_off + s_first, e_last - s_first))
+            for r_i in range(n_rows):
+                idx = (mr0 + r_i) * rpr + col_rib
+                s_o = int(starts[idx]) - s_first
+                e_o = (int(starts[idx + 1]) - 2 - s_first) if (idx + 1 < n_tot) else (e_last - s_first)
+                out_jpg.extend(span_buf[s_o:e_o])
+                if r_i + 1 < n_rows:
+                    out_jpg.extend(bytes([0xFF, 0xD0 + (r_i % 8)]))
+        else:
+            for r_i in range(n_rows):
+                idx = (mr0 + r_i) * rpr + col_rib
+                s_o = int(starts[idx])
+                e_o = (int(starts[idx + 1]) - 2) if (idx + 1 < n_tot) else (stream_len - 2)
+                out_jpg.extend(self._read_exact(stream_off + s_o, e_o - s_o))
+                if r_i + 1 < n_rows:
+                    out_jpg.extend(bytes([0xFF, 0xD0 + (r_i % 8)]))
+
+        out_jpg.extend(b"\xff\xd9")
+        return bytes(out_jpg), n_rows * nm["mcu_h"], rib_w
 
     def _decode_chunk_bytes(self, p: Dict, raw: bytes, expected_h: int, expected_w: int) -> np.ndarray:
         comp = p["compression"]
@@ -478,6 +667,10 @@ class StreamingTiffWSIReader:
                 full_jpg = jpref + (raw[2:] if raw[:2] == b"\xff\xd8" else raw)
             else:
                 full_jpg = raw
+            # Leica/Aperio SVS stores raw RGB DCT (`PhotometricInterpretation == 2`) without JFIF or Adobe APP14;
+            # inject 14-byte Adobe APP14 (`transform=0`) so libjpeg-turbo decodes true RGB instead of YCbCr!
+            if p.get("photometric") == 2 and full_jpg[:2] == b"\xff\xd8" and b"JFIF" not in full_jpg[:64] and b"Adobe" not in full_jpg[:64]:
+                full_jpg = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00" + full_jpg[2:]
             im = Image.open(io.BytesIO(full_jpg))
             arr = np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.uint8)
             return arr[:expected_h, :expected_w, :]
@@ -518,9 +711,11 @@ class StreamingTiffWSIReader:
         raw = self._read_exact(off, b_cnt)
         decoded = self._decode_chunk_bytes(p, raw, exp_h, exp_w)
         if decoded.nbytes <= 4 * 1024 * 1024:
-            if len(self._chunk_cache) >= 400:
-                self._chunk_cache.popitem(last=False)
+            while self._chunk_cache and self._chunk_cache_bytes + decoded.nbytes > 48 * 1024 * 1024:
+                _, evicted = self._chunk_cache.popitem(last=False)
+                self._chunk_cache_bytes -= evicted.nbytes
             self._chunk_cache[key] = decoded
+            self._chunk_cache_bytes += decoded.nbytes
         return decoded
 
     def read_region_zstack(
@@ -546,6 +741,7 @@ class StreamingTiffWSIReader:
 
         # Collect uncached tile spans and coalesce adjacent file byte ranges into single sequential reads
         io_spans = []  # (off, b_cnt, zi, tid, p, th, tw)
+        ndpi_jobs = []  # (zi, vtid, p, jpg_bytes, exp_h, exp_w)
         for zi in z_list:
             p = self.z_ifds[zi]
             if p["is_tiled"] and p["compression"] != 1:
@@ -563,8 +759,21 @@ class StreamingTiffWSIReader:
                         b_cnt = cnts_arr[tid]
                         if b_cnt > 0 and (zi, tid) not in self._chunk_cache:
                             io_spans.append((offs_arr[tid], b_cnt, zi, tid, p, th, tw))
+            elif p.get("ndpi_mcu") is not None:
+                nm = p["ndpi_mcu"]
+                vtw, vth = nm["rib_w"], nm["blk_h_px"]
+                rpr = nm["ribs_per_row"]
+                n_vrows = int(math.ceil(p["height"] / vth))
+                cx0, cx1 = max(0, x0 // vtw), min(rpr - 1, (x1 - 1) // vtw)
+                ry0, ry1 = max(0, y0 // vth), min(n_vrows - 1, (y1 - 1) // vth)
+                for vty in range(ry0, ry1 + 1):
+                    for vtx in range(cx0, cx1 + 1):
+                        vtid = 1_000_000_000 + vty * rpr + vtx
+                        if (zi, vtid) not in self._chunk_cache:
+                            jpg_b, eh, ew = self._read_ndpi_virtual_tile_jpeg(nm, vty, vtx)
+                            ndpi_jobs.append((zi, vtid, p, jpg_b, eh, ew))
 
-        uncached_jobs = []
+        uncached_jobs = list(ndpi_jobs)
         if io_spans:
             io_spans.sort(key=lambda s: s[0])
             run_start, run_end = io_spans[0][0], io_spans[0][0] + io_spans[0][1]
@@ -597,10 +806,12 @@ class StreamingTiffWSIReader:
         predecoded_local: Dict[Tuple[int, int], np.ndarray] = {}
         for (zi, tid, _p, _raw, _th, _tw), dec_arr in zip(uncached_jobs, decoded_list):
             predecoded_local[(zi, tid)] = dec_arr
-            if cache_tiles and dec_arr.nbytes <= 4 * 1024 * 1024:
-                if len(self._chunk_cache) >= 520:
-                    self._chunk_cache.popitem(last=False)
+            if cache_tiles and dec_arr.nbytes <= 4 * 1024 * 1024 and (zi, tid) not in self._chunk_cache:
+                while self._chunk_cache and self._chunk_cache_bytes + dec_arr.nbytes > 48 * 1024 * 1024:
+                    _, evicted = self._chunk_cache.popitem(last=False)
+                    self._chunk_cache_bytes -= evicted.nbytes
                 self._chunk_cache[(zi, tid)] = dec_arr
+                self._chunk_cache_bytes += dec_arr.nbytes
 
         for out_zi, zi in enumerate(z_list):
             p = self.z_ifds[zi]
@@ -623,6 +834,31 @@ class StreamingTiffWSIReader:
                             tile_rgb = self._get_cached_chunk(zi, tid, p, p["offsets"][tid], b_cnt, th, tw)
 
                         gy0, gx0 = ty * th, tx * tw
+                        iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_rgb.shape[0])
+                        ix0, ix1 = max(x0, gx0), min(x1, gx0 + tile_rgb.shape[1])
+                        if iy1 > iy0 and ix1 > ix0:
+                            out[out_zi, iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = tile_rgb[
+                                iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0
+                            ]
+            elif p.get("ndpi_mcu") is not None:
+                nm = p["ndpi_mcu"]
+                vtw, vth = nm["rib_w"], nm["blk_h_px"]
+                rpr = nm["ribs_per_row"]
+                n_vrows = int(math.ceil(p["height"] / vth))
+                cx0, cx1 = max(0, x0 // vtw), min(rpr - 1, (x1 - 1) // vtw)
+                ry0, ry1 = max(0, y0 // vth), min(n_vrows - 1, (y1 - 1) // vth)
+                for vty in range(ry0, ry1 + 1):
+                    for vtx in range(cx0, cx1 + 1):
+                        vtid = 1_000_000_000 + vty * rpr + vtx
+                        tile_rgb = predecoded_local.get((zi, vtid))
+                        if tile_rgb is None:
+                            tile_rgb = self._chunk_cache.get((zi, vtid))
+                            if tile_rgb is not None:
+                                self._chunk_cache.move_to_end((zi, vtid))
+                            else:
+                                jpg_b, eh, ew = self._read_ndpi_virtual_tile_jpeg(nm, vty, vtx)
+                                tile_rgb = self._decode_chunk_bytes(p, jpg_b, eh, ew)
+                        gy0, gx0 = vty * vth, vtx * vtw
                         iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_rgb.shape[0])
                         ix0, ix1 = max(x0, gx0), min(x1, gx0 + tile_rgb.shape[1])
                         if iy1 > iy0 and ix1 > ix0:
@@ -674,15 +910,57 @@ class StreamingTiffWSIReader:
 
     def build_downsampled_overview(self, div: int = 4, block_hw: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Stream the entire slide in constant memory (`block_hw x block_hw` chunks) to build:
-          1. Per-plane white-point vector i0_per_z (Z, 3) uint8
-          2. Artifact-free `div`x downsampled whole-slide overview RGB (H//div, W//div, 3)
+        Build artifact-free `div`x downsampled whole-slide overview RGB (H//div, W//div, 3) + `i0_per_z`:
+          - On gigapixel whole slides (`H * W >= 25 Mpx`) with non-PHI hardware mipmap IFDs, decodes the matching
+            pyramid IFD in ~15 ms instead of streaming 50-300 GB of Level-0 pixels twice!
+          - On research stacks without pyramid IFDs, streams Level-0 in constant memory (`block_hw x block_hw`).
         """
         ov_h = max(16, self.H // div)
         ov_w = max(16, self.W // div)
-        overview = np.full((ov_h, ov_w, 3), 240, dtype=np.uint8)
         i0_samples = [[] for _ in range(self.num_planes)]
 
+        if self.H * self.W >= 25_000_000 and self.pyramid_ifds:
+            # Pick non-PHI pyramid IFD >= ov_w (or largest available <= 8192)
+            ge = [pf for pf in self.pyramid_ifds if pf["width"] >= ov_w]
+            chosen = min(ge, key=lambda pf: pf["width"]) if ge else max(self.pyramid_ifds, key=lambda pf: pf["width"])
+            pw, ph = chosen["width"], chosen["height"]
+            if not chosen["is_tiled"] and len(chosen["offsets"]) == 1:
+                raw_p = self._read_exact(chosen["offsets"][0], chosen["byte_counts"][0])
+                pyr_rgb = self._decode_chunk_bytes(chosen, raw_p, ph, pw)
+            else:
+                pyr_rgb = np.full((ph, pw, 3), 240, dtype=np.uint8)
+                tw, th = chosen["tile_w"], chosen["tile_h"]
+                ntx = int(math.ceil(pw / tw))
+                nty = int(math.ceil(ph / th))
+                for ty in range(nty):
+                    for tx in range(ntx):
+                        tid = ty * ntx + tx
+                        if tid < len(chosen["byte_counts"]) and chosen["byte_counts"][tid] > 0:
+                            raw_t = self._read_exact(chosen["offsets"][tid], chosen["byte_counts"][tid])
+                            trgb = self._decode_chunk_bytes(chosen, raw_t, th, tw)
+                            gy0, gx0 = ty * th, tx * tw
+                            sh, sw = min(ph - gy0, trgb.shape[0]), min(pw - gx0, trgb.shape[1])
+                            pyr_rgb[gy0 : gy0 + sh, gx0 : gx0 + sw] = trgb[:sh, :sw]
+
+            overview = np.asarray(
+                Image.fromarray(pyr_rgb).resize((ov_w, ov_h), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+            # Sample 4 sparse 256x256 patches across Z for per-plane white-point calibration
+            for fy, fx in ((0.1, 0.1), (0.35, 0.35), (0.65, 0.65), (0.85, 0.85)):
+                sy = min(max(0, int(self.H * fy)), max(0, self.H - 256))
+                sx = min(max(0, int(self.W * fx)), max(0, self.W - 256))
+                sub_all = self.read_region_zstack(sy, sx, min(256, self.H), min(256, self.W), cache_tiles=False)
+                for z in range(self.num_planes):
+                    i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))
+
+            i0_per_z = np.stack(
+                [np.clip(np.round(np.median(i0_samples[z], axis=0)), 180, 255).astype(np.uint8) for z in range(self.num_planes)],
+                axis=0,
+            )
+            return overview, i0_per_z
+
+        overview = np.full((ov_h, ov_w, 3), 240, dtype=np.uint8)
         mid_z = self.num_planes // 2
         for y0 in range(0, self.H, block_hw):
             bh = min(block_hw, self.H - y0)

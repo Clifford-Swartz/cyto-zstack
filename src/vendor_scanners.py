@@ -27,6 +27,8 @@ import re
 import struct
 import time
 import zlib
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -56,7 +58,9 @@ class BaseWSIStreamer:
     def __exit__(self, *args):
         self.close()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         raise NotImplementedError
 
     def build_downsampled_overview(self, div: int = 4, block_hw: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
@@ -70,7 +74,7 @@ class BaseWSIStreamer:
             bh = min(block_hw, self.H - y0)
             for x0 in range(0, self.W, block_hw):
                 bw = min(block_hw, self.W - x0)
-                mid_patch = self.read_region_zstack(y0, x0, bh, bw, z_indices=[mid_z])[0]
+                mid_patch = self.read_region_zstack(y0, x0, bh, bw, z_indices=[mid_z], cache_tiles=False)[0]
                 oy0, oy1 = y0 // div, min(ov_h, (y0 + bh) // div)
                 ox0, ox1 = x0 // div, min(ov_w, (x0 + bw) // div)
                 if oy1 > oy0 and ox1 > ox0:
@@ -78,10 +82,13 @@ class BaseWSIStreamer:
                         Image.fromarray(mid_patch).resize((ox1 - ox0, oy1 - oy0), Image.Resampling.BILINEAR),
                         dtype=np.uint8,
                     )
-                if len(i0_samples[0]) < 16:
-                    sub_all = self.read_region_zstack(y0, x0, min(256, bh), min(256, bw))
-                    for z in range(self.num_planes):
-                        i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))
+
+        for fy, fx in ((0.15, 0.15), (0.35, 0.35), (0.5, 0.5), (0.65, 0.65), (0.85, 0.85)):
+            sy = min(max(0, int(self.H * fy)), max(0, self.H - 256))
+            sx = min(max(0, int(self.W * fx)), max(0, self.W - 256))
+            sub_all = self.read_region_zstack(sy, sx, min(256, self.H), min(256, self.W), cache_tiles=False)
+            for z in range(self.num_planes):
+                i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))
 
         i0_per_z = np.stack(
             [np.clip(np.round(np.median(i0_samples[z], axis=0)), 180, 255).astype(np.uint8) for z in range(self.num_planes)],
@@ -117,17 +124,18 @@ class MiraxMRXSStreamer(BaseWSIStreamer):
         cfg.read_string(ini_txt)
 
         gen = cfg["GENERAL"]
+        hier_sec = cfg["HIERARCHICAL"] if "HIERARCHICAL" in cfg else {}
+        lvl0_sec = cfg["LAYER_0_LEVEL_0_SECTION"] if "LAYER_0_LEVEL_0_SECTION" in cfg else {}
+
         self.slide_id = gen.get("SLIDE_ID", "").strip()
         self.slide_ver = gen.get("CURRENT_SLIDE_VERSION", "01.03").strip()
         self.ntx = int(gen.get("IMAGENUMBER_X", "1"))
         self.nty = int(gen.get("IMAGENUMBER_Y", "1"))
-        self.tile_w = int(gen.get("CAMERA_IMAGE_WIDTH", gen.get("TILE_WIDTH", "256")))
-        self.tile_h = int(gen.get("CAMERA_IMAGE_HEIGHT", gen.get("TILE_HEIGHT", "256")))
-        self.W = int(gen.get("SLIDE_WIDTH_PX", str(self.ntx * self.tile_w)))
-        self.H = int(gen.get("SLIDE_HEIGHT_PX", str(self.nty * self.tile_h)))
+        self.tile_w = int(lvl0_sec.get("DIGITIZER_WIDTH", gen.get("CAMERA_IMAGE_WIDTH", gen.get("TILE_WIDTH", "256"))))
+        self.tile_h = int(lvl0_sec.get("DIGITIZER_HEIGHT", gen.get("CAMERA_IMAGE_HEIGHT", gen.get("TILE_HEIGHT", "256"))))
         self.num_planes = int(gen.get("ZSTACK_PLANES", "1"))
         self.dz_um = float(gen.get("ZSTACK_STEP_UM", str(default_dz_um)))
-        self.n_zoom_levels = int(gen.get("ZOOM_LEVELS", "1"))
+        self.n_zoom_levels = int(gen.get("ZOOM_LEVELS", hier_sec.get("HIER_0_COUNT", "1")))
 
         # Parse MPP from Level-0 section if available
         self.mpp_um = 0.24
@@ -159,6 +167,31 @@ class MiraxMRXSStreamer(BaseWSIStreamer):
             {} for _ in range(self.num_planes)
         ]  # z -> {tile_idx: (fileno, offset, length)}
         self._parse_index_dat(idx_path)
+
+        # Infer index grid stride (1 on full 1:1 scans; k on Saved-1_k decimated exports!)
+        self.idx_step_x = 1
+        self.idx_step_y = 1
+        if self.plane_tiles and self.plane_tiles[0]:
+            keys0 = sorted(self.plane_tiles[0].keys())
+            txs = sorted({k % self.ntx for k in keys0})
+            tys = sorted({k // self.ntx for k in keys0})
+            if len(txs) >= 2:
+                gx = 0
+                for a, b in zip(txs[:-1], txs[1:]):
+                    gx = math.gcd(gx, b - a)
+                if gx > 1:
+                    self.idx_step_x = gx
+            if len(tys) >= 2:
+                gy = 0
+                for a, b in zip(tys[:-1], tys[1:]):
+                    gy = math.gcd(gy, b - a)
+                if gy > 1:
+                    self.idx_step_y = gy
+
+        self.grid_nx = max(1, int(math.ceil(self.ntx / self.idx_step_x)))
+        self.grid_ny = max(1, int(math.ceil(self.nty / self.idx_step_y)))
+        self.W = int(gen.get("SLIDE_WIDTH_PX", str(self.grid_nx * self.tile_w)))
+        self.H = int(gen.get("SLIDE_HEIGHT_PX", str(self.grid_ny * self.tile_h)))
 
         # Sort planes monotonically by physical Z
         order = np.argsort(self.z_positions_um)
@@ -196,20 +229,22 @@ class MiraxMRXSStreamer(BaseWSIStreamer):
                 fp.close()
         self._fps.clear()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
         out = np.full((len(z_list), rh, rw, 3), 240, dtype=np.uint8)
 
-        tx0, tx1 = max(0, x0 // self.tile_w), min(self.ntx - 1, (x1 - 1) // self.tile_w)
-        ty0, ty1 = max(0, y0 // self.tile_h), min(self.nty - 1, (y1 - 1) // self.tile_h)
+        tx0, tx1 = max(0, x0 // self.tile_w), min(self.grid_nx - 1, (x1 - 1) // self.tile_w)
+        ty0, ty1 = max(0, y0 // self.tile_h), min(self.grid_ny - 1, (y1 - 1) // self.tile_h)
 
         for out_zi, zi in enumerate(z_list):
             pt_map = self.plane_tiles[zi]
             for ty in range(ty0, ty1 + 1):
                 for tx in range(tx0, tx1 + 1):
-                    tid = ty * self.ntx + tx
+                    tid = (ty * self.idx_step_y) * self.ntx + (tx * self.idx_step_x)
                     if tid not in pt_map:
                         continue
                     fileno, off, blen = pt_map[tid]
@@ -265,6 +300,7 @@ class ZeissCZIStreamer(BaseWSIStreamer):
         self.origin_y = min_y
         self.W = int(max_x - min_x)
         self.H = int(max_y - min_y)
+        self.max_c = max(sb["c"] for sb in self.subblocks)
 
         # Group level-0 subblocks by Z index & physical Z coordinate
         z_map: Dict[int, Tuple[float, List[Dict]]] = {}
@@ -327,14 +363,16 @@ class ZeissCZIStreamer(BaseWSIStreamer):
                     x_st, x_sz, _, x_stored = dims.get("X", (0, 0, 0.0, 0))
                     y_st, y_sz, _, y_stored = dims.get("Y", (0, 0, 0.0, 0))
                     z_st, _, z_coord, _ = dims.get("Z", (0, 1, 0.0, 1))
+                    c_st = dims.get("C", (0, 1, 0.0, 1))[0]
+                    t_st = dims.get("T", (0, 1, 0.0, 1))[0]
 
-                    # Keep ONLY full-resolution Level-0 optical tiles (pyr_type == 0 and stored == logical)
-                    if pyr_type == 0 and x_sz > 0 and y_sz > 0 and x_stored == x_sz and y_stored == y_sz:
+                    # Keep ONLY full-resolution Level-0 optical tiles (pyr_type == 0, stored == logical, timepoint 0)
+                    if pyr_type == 0 and x_sz > 0 and y_sz > 0 and x_stored == x_sz and y_stored == y_sz and t_st == 0 and c_st < 3:
                         z_um = float(z_coord) if abs(z_coord) > 1e-6 else float(z_st * self.default_dz_um)
                         data_off = pos + 32 + full_sb_hdr_len + meta_sz
                         sbs.append({
                             "x": x_st, "y": y_st, "w": x_sz, "h": y_sz,
-                            "z": z_st, "z_um": z_um,
+                            "z": z_st, "z_um": z_um, "c": c_st,
                             "pix_type": pix_type, "comp": comp,
                             "data_off": data_off, "data_sz": int(data_sz),
                         })
@@ -354,17 +392,37 @@ class ZeissCZIStreamer(BaseWSIStreamer):
             return np.array(Image.open(io.BytesIO(raw)).convert("RGB"), dtype=np.uint8)[:h, :w, :]
         if comp == 2:  # zlib / LZW
             raw = zlib.decompress(raw)
+        pt = sb["pix_type"]
+        if pt == 0:  # Gray8
+            return np.frombuffer(raw, dtype=np.uint8)[: h * w].reshape(h, w).copy()
+        if pt == 1:  # Gray16 (12-bit / 16-bit camera sensor)
+            u16 = np.frombuffer(raw, dtype="<u2")[: h * w].reshape(h, w)
+            mx = int(u16.max()) if u16.size > 0 else 0
+            shift = 8 if mx > 4095 else (4 if mx > 255 else 0)
+            return np.right_shift(u16, shift).astype(np.uint8)
+        if pt == 2:  # Gray32Float
+            f32 = np.frombuffer(raw, dtype="<f4")[: h * w].reshape(h, w)
+            hi = float(np.percentile(f32, 99.9)) if f32.size > 0 else 1.0
+            return np.clip((f32 / max(hi, 1e-6)) * 255.0, 0.0, 255.0).astype(np.uint8)
+        if pt == 4:  # Bgr48 (16-bit RGB)
+            u16 = np.frombuffer(raw, dtype="<u2")[: h * w * 3].reshape(h, w, 3)[..., ::-1]
+            mx = int(u16.max()) if u16.size > 0 else 0
+            shift = 8 if mx > 4095 else (4 if mx > 255 else 0)
+            return np.right_shift(u16, shift).astype(np.uint8)
         # Zeiss CZI uncompressed RGB24 (`pix_type == 3`, `Bgr24`) stores BGR channel order!
-        arr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
-        if sb["pix_type"] == 3:
+        arr = np.frombuffer(raw, dtype=np.uint8)[: h * w * 3].reshape(h, w, 3)
+        if pt == 3:
             return arr[..., ::-1].copy()
         return arr.copy()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
-        out = np.full((len(z_list), rh, rw, 3), 240, dtype=np.uint8)
+        bg_val = 0 if self.max_c >= 1 else 240
+        out = np.full((len(z_list), rh, rw, 3), bg_val, dtype=np.uint8)
 
         qx0, qx1 = self.origin_x + x0, self.origin_x + x1
         qy0, qy1 = self.origin_y + y0, self.origin_y + y1
@@ -375,12 +433,17 @@ class ZeissCZIStreamer(BaseWSIStreamer):
                 sx1, sy1 = sx0 + sb["w"], sy0 + sb["h"]
                 if sx1 <= qx0 or sx0 >= qx1 or sy1 <= qy0 or sy0 >= qy1:
                     continue
-                tile_rgb = self._decode_subblock(sb)
+                tile_arr = self._decode_subblock(sb)
                 iy0, iy1 = max(qy0, sy0), min(qy1, sy1)
                 ix0, ix1 = max(qx0, sx0), min(qx1, sx1)
-                out[out_zi, iy0 - qy0 : iy1 - qy0, ix0 - qx0 : ix1 - qx0] = tile_rgb[
-                    iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0
-                ]
+                crop = tile_arr[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0]
+                if crop.ndim == 2:
+                    if self.max_c >= 1:
+                        out[out_zi, iy0 - qy0 : iy1 - qy0, ix0 - qx0 : ix1 - qx0, sb["c"]] = crop
+                    else:
+                        out[out_zi, iy0 - qy0 : iy1 - qy0, ix0 - qx0 : ix1 - qx0, :] = crop[..., None]
+                else:
+                    out[out_zi, iy0 - qy0 : iy1 - qy0, ix0 - qx0 : ix1 - qx0] = crop
         return out
 
 
@@ -409,8 +472,17 @@ class OlympusVSIETSStreamer(BaseWSIStreamer):
         if sis_hdr[:4] != b"SIS\x00":
             raise ValueError(f"Not an Olympus SIS/ETS container: {ets_path}")
         self.ndim = struct.unpack_from("<I", sis_hdr, 0x0C)[0]
-        sec_off, sec_sz = struct.unpack_from("<II", sis_hdr, 0x10)
-        tile_tbl_off, ntiles = struct.unpack_from("<II", sis_hdr, 0x1C)
+        # Genuine 64-bit SIS v3 stores uint64 offsets at 0x10 (`sec_off`), 0x18 (`sec_sz`), 0x20 (`tile_tbl_off`), and uint32 `ntiles` at 0x28!
+        u32_14 = struct.unpack_from("<I", sis_hdr, 0x14)[0]
+        u64_20 = struct.unpack_from("<Q", sis_hdr, 0x20)[0]
+        if u32_14 == 0 and u64_20 > 0:
+            sec_off = int(struct.unpack_from("<Q", sis_hdr, 0x10)[0])
+            sec_sz = int(struct.unpack_from("<Q", sis_hdr, 0x18)[0])
+            tile_tbl_off = int(u64_20)
+            ntiles = int(struct.unpack_from("<I", sis_hdr, 0x28)[0])
+        else:
+            sec_off, sec_sz = struct.unpack_from("<II", sis_hdr, 0x10)
+            tile_tbl_off, ntiles = struct.unpack_from("<II", sis_hdr, 0x1C)
 
         self._fp.seek(sec_off)
         ets_hdr = self._fp.read(max(64, sec_sz))
@@ -424,29 +496,46 @@ class OlympusVSIETSStreamer(BaseWSIStreamer):
         if 0.05 <= cand_dz <= 20.0:
             self.dz_um = float(cand_dz)
 
-        # Parse tile records: `<I` ndim + `<{ndim}i` coords + `<Q` offset + `<I` byte_len + `<I` flags
+        # Parse tile records: `<I` ndim + `<{ndim}i` coords + `<Q` offset + `<I` byte_len + `<I` chunk_idx
         rec_sz = 4 * (self.ndim + 5)
         self._fp.seek(tile_tbl_off)
         tbl_bytes = self._fp.read(ntiles * rec_sz)
 
-        # Keep ONLY pyramid level 0 tiles (`flags == 0` and last coord pyramid_level == 0 if ndim >= 4)
-        self.tiles_by_z: Dict[int, Dict[Tuple[int, int], Tuple[int, int]]] = {}
-        max_tx, max_ty = 0, 0
         fmt_rec = f"<I{self.ndim}iQII"
+        raw_recs = []
         for i in range(ntiles):
             unpacked = struct.unpack_from(fmt_rec, tbl_bytes, i * rec_sz)
             coords = unpacked[1 : 1 + self.ndim]
             f_off, b_len, flags = unpacked[1 + self.ndim], unpacked[2 + self.ndim], unpacked[3 + self.ndim]
-            tx = int(coords[0])
-            ty = int(coords[1])
-            tz = int(coords[2]) if self.ndim >= 3 else 0
-            pyr_lvl = int(coords[3]) if self.ndim >= 4 else int(flags)
-            if pyr_lvl != 0 or b_len == 0:
+            pyr_lvl = int(coords[-1]) if self.ndim >= 4 else int(flags)
+            if pyr_lvl == 0 and b_len > 0:
+                raw_recs.append((coords, int(f_off), int(b_len)))
+
+        # Map Olympus cellSens multi-dimensional axes:
+        #   ndim == 4: (tx, ty, tz, pyr)
+        #   ndim == 5: (tx, ty, tz, tc, pyr)
+        #   ndim >= 6: (tx, ty, tt, tz, tc, pyr) when coord[3] varies across Z, else (tx, ty, tz, 0, tc, pyr)
+        use_c3_as_z = self.ndim >= 6 and len({r[0][3] for r in raw_recs}) > 1
+        self.tiles_by_z: Dict[int, Dict[Tuple[int, int, int], Tuple[int, int]]] = {}
+        max_tx, max_ty, max_tc = 0, 0, 0
+        for coords, f_off, b_len in raw_recs:
+            tx, ty = int(coords[0]), int(coords[1])
+            if use_c3_as_z:
+                if int(coords[2]) != 0:  # keep timepoint/scene 0
+                    continue
+                tz = int(coords[3])
+                tc = int(coords[4]) if self.ndim >= 5 else 0
+            else:
+                tz = int(coords[2]) if self.ndim >= 3 else 0
+                tc = int(coords[3]) if self.ndim >= 5 else 0
+            if tc >= 3:
                 continue
             max_tx = max(max_tx, tx)
             max_ty = max(max_ty, ty)
-            self.tiles_by_z.setdefault(tz, {})[(ty, tx)] = (int(f_off), int(b_len))
+            max_tc = max(max_tc, tc)
+            self.tiles_by_z.setdefault(tz, {})[(ty, tx, tc)] = (f_off, b_len)
 
+        self.max_tc = max_tc
         self.ntx = max_tx + 1
         self.nty = max_ty + 1
         self.W = self.ntx * self.tile_w
@@ -465,11 +554,10 @@ class OlympusVSIETSStreamer(BaseWSIStreamer):
         sib = path.parent / f"_{path.stem}_"
         if not sib.exists():
             sib = path.with_suffix("")
-        # Choose stack10000 (primary scan) or largest .ets file, explicitly skipping macro/label stack10001+
         ets_candidates = sorted(sib.rglob("*.ets")) if sib.exists() else []
         if not ets_candidates:
             raise FileNotFoundError(f"No companion .ets tile database found for {path}")
-        s10000 = [p for p in ets_candidates if "stack10000" in str(p).lower() or "stack1" in str(p).lower()]
+        s10000 = [p for p in ets_candidates if "stack10000" in str(p).lower()]
         pool = s10000 if s10000 else ets_candidates
         return max(pool, key=lambda p: p.stat().st_size)
 
@@ -483,16 +571,21 @@ class OlympusVSIETSStreamer(BaseWSIStreamer):
         dtype = np.uint16 if self.pix_type == 4 else np.uint8
         arr = np.frombuffer(raw, dtype=dtype).reshape(self.tile_h, self.tile_w, self.spp)
         if dtype == np.uint16:
-            arr = (arr >> 8).astype(np.uint8)
+            mx = int(arr.max()) if arr.size > 0 else 0
+            shift = 8 if mx > 4095 else (4 if mx > 255 else 0)
+            arr = np.right_shift(arr, shift).astype(np.uint8)
         if self.spp == 1:
-            return np.repeat(arr, 3, axis=-1)
+            return arr[..., 0].copy() if self.max_tc >= 1 else np.repeat(arr, 3, axis=-1)
         return arr[..., :3].copy()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
-        out = np.full((len(z_list), rh, rw, 3), 240, dtype=np.uint8)
+        bg_val = 0 if (self.spp == 1 and self.max_tc >= 1) else 240
+        out = np.full((len(z_list), rh, rw, 3), bg_val, dtype=np.uint8)
 
         tx0, tx1 = max(0, x0 // self.tile_w), min(self.ntx - 1, (x1 - 1) // self.tile_w)
         ty0, ty1 = max(0, y0 // self.tile_h), min(self.nty - 1, (y1 - 1) // self.tile_h)
@@ -501,18 +594,21 @@ class OlympusVSIETSStreamer(BaseWSIStreamer):
             tmap = self.z_tile_maps[zi]
             for ty in range(ty0, ty1 + 1):
                 for tx in range(tx0, tx1 + 1):
-                    loc = tmap.get((ty, tx))
-                    if loc is None:
-                        continue
-                    self._fp.seek(loc[0])
-                    tile_rgb = self._decode_ets_tile(self._fp.read(loc[1]))
-                    gy0, gx0 = ty * self.tile_h, tx * self.tile_w
-                    iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_rgb.shape[0])
-                    ix0, ix1 = max(x0, gx0), min(x1, gx0 + tile_rgb.shape[1])
-                    if iy1 > iy0 and ix1 > ix0:
-                        out[out_zi, iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = tile_rgb[
-                            iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0
-                        ]
+                    for tc in range(self.max_tc + 1):
+                        loc = tmap.get((ty, tx, tc))
+                        if loc is None:
+                            continue
+                        self._fp.seek(loc[0])
+                        tile_arr = self._decode_ets_tile(self._fp.read(loc[1]))
+                        gy0, gx0 = ty * self.tile_h, tx * self.tile_w
+                        iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_arr.shape[0])
+                        ix0, ix1 = max(x0, gx0), min(x1, gx0 + tile_arr.shape[1])
+                        if iy1 > iy0 and ix1 > ix0:
+                            crop = tile_arr[iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0]
+                            if crop.ndim == 2:
+                                out[out_zi, iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0, tc] = crop
+                            else:
+                                out[out_zi, iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = crop
         return out
 
 
@@ -540,6 +636,8 @@ class DicomWSIStreamer(BaseWSIStreamer):
 
         dcm_files = sorted(self.path.glob("*.dcm")) if self.path.is_dir() else [self.path]
         self._fps: List[object] = []
+        self._tile_cache: OrderedDict[Tuple[int, int], np.ndarray] = OrderedDict()
+        self._decode_pool = ThreadPoolExecutor(max_workers=max(1, min(16, os.cpu_count() or 8)))
         plane_records: List[Dict] = []
 
         for df in dcm_files:
@@ -550,10 +648,19 @@ class DicomWSIStreamer(BaseWSIStreamer):
         if not plane_records:
             raise ValueError(f"No primary VOLUME Z-planes found in DICOM WSI {self.path} (all LABEL/OVERVIEW?)")
 
-        # Keep only highest-resolution pyramid level
+        # Keep highest-resolution pyramid level as Level-0 Z-planes, and retain mid-size mipmap for fast overview!
         max_area = max(p["W"] * p["H"] for p in plane_records)
         primary = [p for p in plane_records if p["W"] * p["H"] >= 0.95 * max_area]
-        primary.sort(key=lambda p: p["z_um"])
+        self.pyramid_planes = [
+            p for p in plane_records if p["W"] * p["H"] < 0.85 * max_area and 256 <= p["W"] <= 8192 and 256 <= p["H"] <= 8192
+        ]
+
+        # If multi-instance Z-stack files lack distinct (0040,074A) Z tags, assign monotonic physical Z by file order!
+        if len(primary) > 1 and len({round(p["z_um"], 4) for p in primary}) == 1:
+            for idx_p, p in enumerate(primary):
+                p["z_um"] = float(idx_p * default_dz_um)
+        else:
+            primary.sort(key=lambda p: p["z_um"])
 
         self.W = primary[0]["W"]
         self.H = primary[0]["H"]
@@ -587,10 +694,14 @@ class DicomWSIStreamer(BaseWSIStreamer):
             while fp.tell() + 8 <= end_pos:
                 grp, elem = struct.unpack("<HH", fp.read(4))
                 if grp == 0xFFFE:
-                    # Sequence item / delimiter
                     (ilen,) = struct.unpack("<I", fp.read(4))
-                    if elem == 0xE000 and ilen != 0xFFFFFFFF:
-                        _walk_elements(fp.tell() + ilen)
+                    if elem in (0xE00D, 0xE0DD):
+                        return
+                    if elem == 0xE000:
+                        if ilen == 0xFFFFFFFF:
+                            _walk_elements(end_pos)
+                        else:
+                            _walk_elements(fp.tell() + ilen)
                     continue
 
                 vr = fp.read(2)
@@ -609,17 +720,46 @@ class DicomWSIStreamer(BaseWSIStreamer):
                 if (grp, elem) == (0x7FE0, 0x0010):
                     # Encapsulated PixelData fragments: Item 0 = Basic Offset Table, Items 1..N = compressed tiles
                     if vlen == 0xFFFFFFFF:
-                        item_idx = 0
-                        while fp.tell() + 8 <= fsize:
-                            ig, ie, ilen = struct.unpack("<HHI", fp.read(8))
-                            if (ig, ie) == (0xFFFE, 0xE0DD):
-                                break
-                            if (ig, ie) == (0xFFFE, 0xE000):
-                                cur_off = fp.tell()
-                                if item_idx > 0 and ilen > 0:
-                                    frag_locs.append((cur_off, ilen))
-                                fp.seek(ilen, os.SEEK_CUR)
-                                item_idx += 1
+                        used_bot = False
+                        if fp.tell() + 8 <= fsize:
+                            ig0, ie0, bot_len = struct.unpack("<HHI", fp.read(8))
+                            if (ig0, ie0) == (0xFFFE, 0xE000):
+                                if bot_len >= 4 and bot_len % 4 == 0 and fp.tell() + bot_len + 8 <= fsize:
+                                    # Fast O(1) Basic Offset Table path: zero per-tile disk seeks across multi-GB .dcm!
+                                    bot_arr = np.frombuffer(fp.read(bot_len), dtype="<u4")
+                                    first_item_pos = fp.tell()
+                                    last_item_pos = first_item_pos + int(bot_arr[-1])
+                                    if int(bot_arr[0]) == 0 and last_item_pos + 8 <= fsize:
+                                        g_f, e_f, len_f = struct.unpack("<HHI", fp.read(8))
+                                        fp.seek(last_item_pos)
+                                        g_l, e_l, len_l = struct.unpack("<HHI", fp.read(8))
+                                        if (g_f, e_f) == (0xFFFE, 0xE000) and (g_l, e_l) == (0xFFFE, 0xE000) and (
+                                            len(bot_arr) == 1 or int(bot_arr[1]) - int(bot_arr[0]) == 8 + len_f
+                                        ):
+                                            offs64 = first_item_pos + bot_arr.astype(np.int64) + 8
+                                            lens64 = np.empty_like(offs64)
+                                            if len(bot_arr) > 1:
+                                                lens64[:-1] = (bot_arr[1:].astype(np.int64) - bot_arr[:-1].astype(np.int64)) - 8
+                                            lens64[-1] = int(len_l)
+                                            frag_locs.extend(zip(offs64.tolist(), lens64.tolist()))
+                                            used_bot = True
+                                    if not used_bot:
+                                        fp.seek(first_item_pos)
+                                elif bot_len > 0:
+                                    fp.seek(bot_len, os.SEEK_CUR)
+                            else:
+                                fp.seek(-8, os.SEEK_CUR)
+
+                        if not used_bot:
+                            while fp.tell() + 8 <= fsize:
+                                ig, ie, ilen = struct.unpack("<HHI", fp.read(8))
+                                if (ig, ie) == (0xFFFE, 0xE0DD):
+                                    break
+                                if (ig, ie) == (0xFFFE, 0xE000):
+                                    cur_off = fp.tell()
+                                    if ilen > 0:
+                                        frag_locs.append((cur_off, ilen))
+                                    fp.seek(ilen, os.SEEK_CUR)
                     else:
                         frag_locs.append((fp.tell(), vlen))
                         fp.seek(vlen, os.SEEK_CUR)
@@ -689,12 +829,23 @@ class DicomWSIStreamer(BaseWSIStreamer):
         }]
 
     def close(self):
+        if hasattr(self, "_decode_pool") and self._decode_pool is not None:
+            self._decode_pool.shutdown(wait=False)
+            self._decode_pool = None
+        self._tile_cache.clear()
         for fp in self._fps:
             if fp and not fp.closed:
                 fp.close()
         self._fps.clear()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    @staticmethod
+    def _decode_dcm_frag(raw: bytes) -> np.ndarray:
+        im = Image.open(io.BytesIO(raw))
+        return np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.uint8)
+
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
@@ -703,20 +854,53 @@ class DicomWSIStreamer(BaseWSIStreamer):
         tx0, tx1 = max(0, x0 // self.tile_w), min(self.ntx - 1, (x1 - 1) // self.tile_w)
         ty0, ty1 = max(0, y0 // self.tile_h), min(self.nty - 1, (y1 - 1) // self.tile_h)
 
-        for out_zi, zi in enumerate(z_list):
+        uncached = []
+        for zi in z_list:
             pl = self.planes[zi]
             fp = pl["fp"]
             frags = pl["frags"]
             for ty in range(ty0, ty1 + 1):
                 for tx in range(tx0, tx1 + 1):
                     tid = ty * self.ntx + tx
-                    if tid >= len(frags):
+                    if tid < len(frags) and frags[tid][1] > 0 and (zi, tid) not in self._tile_cache:
+                        off, blen = frags[tid]
+                        fp.seek(off)
+                        uncached.append((zi, tid, fp.read(blen)))
+
+        if len(uncached) >= 2 and self._decode_pool is not None:
+            dec_list = list(self._decode_pool.map(lambda it: self._decode_dcm_frag(it[2]), uncached))
+        else:
+            dec_list = [self._decode_dcm_frag(it[2]) for it in uncached]
+
+        local_dec: Dict[Tuple[int, int], np.ndarray] = {}
+        if not hasattr(self, "_tile_cache_bytes"):
+            self._tile_cache_bytes = 0
+        for (zi, tid, _raw), arr in zip(uncached, dec_list):
+            local_dec[(zi, tid)] = arr
+            if cache_tiles and arr.nbytes <= 4 * 1024 * 1024 and (zi, tid) not in self._tile_cache:
+                while self._tile_cache and self._tile_cache_bytes + arr.nbytes > 48 * 1024 * 1024:
+                    _, evicted = self._tile_cache.popitem(last=False)
+                    self._tile_cache_bytes -= evicted.nbytes
+                self._tile_cache[(zi, tid)] = arr
+                self._tile_cache_bytes += arr.nbytes
+
+        for out_zi, zi in enumerate(z_list):
+            pl = self.planes[zi]
+            frags = pl["frags"]
+            for ty in range(ty0, ty1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    tid = ty * self.ntx + tx
+                    if tid >= len(frags) or frags[tid][1] == 0:
                         continue
-                    off, blen = frags[tid]
-                    if blen == 0:
-                        continue
-                    fp.seek(off)
-                    tile_rgb = np.array(Image.open(io.BytesIO(fp.read(blen))).convert("RGB"), dtype=np.uint8)
+                    tile_rgb = local_dec.get((zi, tid))
+                    if tile_rgb is None:
+                        tile_rgb = self._tile_cache.get((zi, tid))
+                        if tile_rgb is not None:
+                            self._tile_cache.move_to_end((zi, tid))
+                        else:
+                            fp = pl["fp"]
+                            fp.seek(frags[tid][0])
+                            tile_rgb = self._decode_dcm_frag(fp.read(frags[tid][1]))
                     gy0, gx0 = ty * self.tile_h, tx * self.tile_w
                     iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_rgb.shape[0])
                     ix0, ix1 = max(x0, gx0), min(x1, gx0 + tile_rgb.shape[1])
@@ -725,6 +909,93 @@ class DicomWSIStreamer(BaseWSIStreamer):
                             iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0
                         ]
         return out
+
+    def build_downsampled_overview(self, div: int = 4, block_hw: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
+        ov_h = max(16, self.H // div)
+        ov_w = max(16, self.W // div)
+        if self.H * self.W >= 25_000_000 and self.pyramid_planes:
+            ge = [p for p in self.pyramid_planes if p["W"] >= ov_w]
+            chosen = min(ge, key=lambda p: p["W"]) if ge else max(self.pyramid_planes, key=lambda p: p["W"])
+            pw, ph, tw, th = chosen["W"], chosen["H"], chosen["tile_w"], chosen["tile_h"]
+            ntx, nty = int(math.ceil(pw / tw)), int(math.ceil(ph / th))
+            pyr_rgb = np.full((ph, pw, 3), 240, dtype=np.uint8)
+            fp, frags = chosen["fp"], chosen["frags"]
+            for ty in range(nty):
+                for tx in range(ntx):
+                    tid = ty * ntx + tx
+                    if tid < len(frags) and frags[tid][1] > 0:
+                        fp.seek(frags[tid][0])
+                        trgb = self._decode_dcm_frag(fp.read(frags[tid][1]))
+                        gy0, gx0 = ty * th, tx * tw
+                        sh, sw = min(ph - gy0, trgb.shape[0]), min(pw - gx0, trgb.shape[1])
+                        pyr_rgb[gy0 : gy0 + sh, gx0 : gx0 + sw] = trgb[:sh, :sw]
+            overview = np.asarray(Image.fromarray(pyr_rgb).resize((ov_w, ov_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+            i0_samples = [[] for _ in range(self.num_planes)]
+            for fy, fx in ((0.1, 0.1), (0.35, 0.35), (0.65, 0.65), (0.85, 0.85)):
+                sy = min(max(0, int(self.H * fy)), max(0, self.H - 256))
+                sx = min(max(0, int(self.W * fx)), max(0, self.W - 256))
+                sub_all = self.read_region_zstack(sy, sx, min(256, self.H), min(256, self.W), cache_tiles=False)
+                for z in range(self.num_planes):
+                    i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))
+            i0_per_z = np.stack(
+                [np.clip(np.round(np.median(i0_samples[z], axis=0)), 180, 255).astype(np.uint8) for z in range(self.num_planes)],
+                axis=0,
+            )
+            return overview, i0_per_z
+
+        if self.H * self.W >= 25_000_000 and div >= 8:
+            # Fast 1/8 hardware libjpeg IDCT overview when a gigapixel DICOM series omits pyramid instances!
+            pl = self.planes[self.num_planes // 2]
+            fp, frags = pl["fp"], pl["frags"]
+            tw, th = self.tile_w, self.tile_h
+            scale = 8 if (tw >= 128 and th >= 128) else 4
+            stw, sth = max(1, tw // scale), max(1, th // scale)
+            canvas_h, canvas_w = max(16, self.H // scale), max(16, self.W // scale)
+            pyr_rgb = np.full((canvas_h, canvas_w, 3), 240, dtype=np.uint8)
+            def _dec_draft(raw_b: bytes) -> np.ndarray:
+                im = Image.open(io.BytesIO(raw_b))
+                im.draft("RGB", (stw, sth))
+                arr = np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.uint8)
+                if arr.shape[0] != sth or arr.shape[1] != stw:
+                    arr = np.asarray(Image.fromarray(arr).resize((stw, sth), Image.Resampling.BILINEAR), dtype=np.uint8)
+                return arr
+
+            # Stream 4 tile-rows per wave so compressed JPEG bytes never exceed ~8 MB RAM on 3+ Gpx slides!
+            for ty_base in range(0, self.nty, 4):
+                valid_jobs = []
+                for ty in range(ty_base, min(self.nty, ty_base + 4)):
+                    for tx in range(self.ntx):
+                        tid = ty * self.ntx + tx
+                        if tid < len(frags) and frags[tid][1] > 0:
+                            fp.seek(frags[tid][0])
+                            valid_jobs.append((ty, tx, fp.read(frags[tid][1])))
+                if not valid_jobs:
+                    continue
+                thumbs = (
+                    list(self._decode_pool.map(lambda j: _dec_draft(j[2]), valid_jobs))
+                    if (len(valid_jobs) >= 4 and self._decode_pool is not None)
+                    else [_dec_draft(j[2]) for j in valid_jobs]
+                )
+                for (ty, tx, _raw), trgb in zip(valid_jobs, thumbs):
+                    gy0, gx0 = ty * sth, tx * stw
+                    sh, sw = min(canvas_h - gy0, trgb.shape[0]), min(canvas_w - gx0, trgb.shape[1])
+                    if sh > 0 and sw > 0:
+                        pyr_rgb[gy0 : gy0 + sh, gx0 : gx0 + sw] = trgb[:sh, :sw]
+
+            overview = np.asarray(Image.fromarray(pyr_rgb).resize((ov_w, ov_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+            i0_samples = [[] for _ in range(self.num_planes)]
+            for fy, fx in ((0.15, 0.15), (0.35, 0.35), (0.65, 0.65), (0.85, 0.85)):
+                sy = min(max(0, int(self.H * fy)), max(0, self.H - 256))
+                sx = min(max(0, int(self.W * fx)), max(0, self.W - 256))
+                sub_all = self.read_region_zstack(sy, sx, min(256, self.H), min(256, self.W), cache_tiles=False)
+                for z in range(self.num_planes):
+                    i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))
+            i0_per_z = np.stack(
+                [np.clip(np.round(np.median(i0_samples[z], axis=0)), 180, 255).astype(np.uint8) for z in range(self.num_planes)],
+                axis=0,
+            )
+            return overview, i0_per_z
+        return super().build_downsampled_overview(div=div, block_hw=block_hw)
 
 
 # ==============================================================================
@@ -792,6 +1063,7 @@ class PhilipsISyntaxStreamer(BaseWSIStreamer):
 
                 self._pyisyntax_obj = isyntax.ISyntax.open(str(self.path))
                 self.W, self.H = self._pyisyntax_obj.dimensions
+                self.mpp_um = float(getattr(self._pyisyntax_obj, "mpp_x", 0.25) or 0.25)
                 self.num_planes = 1
                 self.z_positions_um = np.array([0.0], dtype=np.float32)
             except ImportError as exc:
@@ -807,7 +1079,9 @@ class PhilipsISyntaxStreamer(BaseWSIStreamer):
         if self._fp and not self._fp.closed:
             self._fp.close()
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
@@ -835,6 +1109,32 @@ class PhilipsISyntaxStreamer(BaseWSIStreamer):
                             iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0
                         ]
         return out
+
+    def build_downsampled_overview(self, div: int = 4, block_hw: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
+        if self._pyisyntax_obj is not None and getattr(self._pyisyntax_obj, "level_count", 0) > 1:
+            ov_h = max(16, self.H // div)
+            ov_w = max(16, self.W // div)
+            lvl_dims = list(self._pyisyntax_obj.level_dimensions)
+            chosen_lvl = len(lvl_dims) - 1
+            for lvl_i, (lw, lh) in enumerate(lvl_dims):
+                if lw <= max(4096, ov_w * 2) and lh <= max(4096, ov_h * 2):
+                    chosen_lvl = lvl_i
+                    break
+            lw, lh = lvl_dims[chosen_lvl]
+            rgba = np.asarray(self._pyisyntax_obj.read_region(0, 0, lw, lh, level=chosen_lvl), dtype=np.uint8)
+            overview = np.asarray(
+                Image.fromarray(rgba[..., :3]).resize((ov_w, ov_h), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+            i0_samples = []
+            for fy, fx in ((0.15, 0.15), (0.35, 0.35), (0.65, 0.65), (0.85, 0.85)):
+                sy = min(max(0, int(self.H * fy)), max(0, self.H - 256))
+                sx = min(max(0, int(self.W * fx)), max(0, self.W - 256))
+                sub0 = self.read_region_zstack(sy, sx, min(256, self.H), min(256, self.W), cache_tiles=False)[0]
+                i0_samples.append(np.percentile(sub0.reshape(-1, 3), 97.0, axis=0))
+            i0_per_z = np.clip(np.round(np.median(i0_samples, axis=0)), 180, 255).astype(np.uint8)[None, :]
+            return overview, i0_per_z
+        return super().build_downsampled_overview(div=div, block_hw=block_hw)
 
 
 # ==============================================================================
@@ -866,7 +1166,9 @@ class FolderZStackStreamer(BaseWSIStreamer):
         self.num_planes = len(self.files)
         self.z_positions_um = np.arange(self.num_planes, dtype=np.float32) * float(default_dz_um)
 
-    def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
+    def read_region_zstack(
+        self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None, cache_tiles: bool = True
+    ) -> np.ndarray:
         y1, x1 = min(self.H, y0 + h), min(self.W, x0 + w)
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
         out = np.empty((len(z_list), y1 - y0, x1 - x0, 3), dtype=np.uint8)

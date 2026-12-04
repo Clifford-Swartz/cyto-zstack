@@ -16,6 +16,7 @@ from scipy import ndimage
 
 from .fast_ops import (
     fast_batch_tier2_short_circuit,
+    fast_binary_dilate_2d,
     fast_binary_open_close_2d,
     fast_box_blur_2d,
     fast_rgb_to_od_lut,
@@ -101,6 +102,8 @@ def predict_tier1_volume(
     Identical in encoder and standalone decoder.
     """
     th, tw, _ = s_rgb.shape
+    if Z == 1:
+        return s_rgb[None, ...].copy()
     z_star = np.array(
         Image.fromarray(z_grid).resize((tw, th), resample=Image.Resampling.BILINEAR),
         dtype=np.float32,
@@ -403,12 +406,30 @@ def _detect_nucleated_objects(
         return objects
 
     slices = ndimage.find_objects(labeled)
-    areas_all = np.bincount(labeled.ravel())
+    lbl_flat = labeled.ravel()
+    areas_all = np.bincount(lbl_flat)
+    valid_ids = np.flatnonzero((areas_all[1:] >= 18) & (areas_all[1:] <= 160000)) + 1
+    if valid_ids.size == 0:
+        return objects
+
+    # On hypercellular histology / marrow clot windows (>80 components per window), rank in C (`0.3 ms`)
+    # and retain top chromatin-dense, largest, and strided baseline objects so RAM & runtime stay O(1)!
+    if valid_ids.size > 80:
+        sum_od = np.bincount(lbl_flat, weights=nuc_score.ravel())[valid_ids]
+        mean_od = sum_od / np.maximum(areas_all[valid_ids], 1)
+        top_od = valid_ids[np.argpartition(-mean_od, 48)[:48]]
+        top_ar = valid_ids[np.argpartition(-areas_all[valid_ids], 16)[:16]]
+        ref_str = valid_ids[:: max(1, valid_ids.size // 16)][:16]
+        iter_ids = np.unique(np.concatenate([top_od, top_ar, ref_str])).tolist()
+    else:
+        iter_ids = valid_ids.tolist()
+
     nty, ntx = tile_tiers.shape
     eh, ew = energy.shape[1], energy.shape[2]
 
-    for comp_id, sl in enumerate(slices, start=1):
-        if sl is None or int(areas_all[comp_id]) < 18:
+    for comp_id in iter_ids:
+        sl = slices[comp_id - 1]
+        if sl is None:
             continue
         area = int(areas_all[comp_id])
         ys, xs = sl
@@ -724,15 +745,19 @@ class CZSReader:
         return self._tile_dir, self._ml_objects, bytes_read
 
     def _ensure_overview(self) -> int:
-        if self._overview_full is not None:
+        if self._overview_full is not None or getattr(self, "_overview_small", None) is not None:
             return 0
         self._fp.seek(HEADER_SIZE + self.Z * 3)
         (ov_len,) = struct.unpack("<I", self._fp.read(4))
         ov_bytes = self._fp.read(ov_len)
-        self._overview_full = np.array(
-            Image.open(io.BytesIO(ov_bytes)).convert("RGB").resize((self.W, self.H), resample=Image.Resampling.BICUBIC),
-            dtype=np.uint8,
-        )
+        ov_im = Image.open(io.BytesIO(ov_bytes)).convert("RGB")
+        # Keep full upsampled overview ONLY on small/medium FOVs (<25 Mpx); on gigapixel WSIs keep compact `<=4096px` overview!
+        if self.H * self.W <= 25_000_000:
+            self._overview_full = np.asarray(ov_im.resize((self.W, self.H), resample=Image.Resampling.BICUBIC), dtype=np.uint8)
+            self._overview_small = None
+        else:
+            self._overview_small = np.asarray(ov_im, dtype=np.uint8)
+            self._overview_full = None
         return 4 + ov_len
 
     def decode_tile_2d_or_3d(self, tile_id: int, full_3d: bool = True) -> Tuple[np.ndarray, int, int]:
@@ -752,7 +777,18 @@ class CZSReader:
 
         if tier == 0:
             b_ov = self._ensure_overview()
-            ov_patch = self._overview_full[y0:y1, x0:x1, :]
+            if self._overview_full is not None:
+                ov_patch = self._overview_full[y0:y1, x0:x1, :]
+            else:
+                oh, ow, _ = self._overview_small.shape
+                oy0 = max(0, y0 // self.overview_div)
+                oy1 = min(oh, max(oy0 + 1, int(math.ceil(y1 / self.overview_div))))
+                ox0 = max(0, x0 // self.overview_div)
+                ox1 = min(ow, max(ox0 + 1, int(math.ceil(x1 / self.overview_div))))
+                ov_patch = np.asarray(
+                    Image.fromarray(self._overview_small[oy0:oy1, ox0:ox1]).resize((tw, th), Image.Resampling.BICUBIC),
+                    dtype=np.uint8,
+                )
             if full_3d:
                 scaled = np.clip(
                     np.round(ov_patch[None].astype(np.float32) * (self.i0_per_z_f[:, None, None, :] / np.maximum(self.i0_f[None, None, None, :], 1.0))),
@@ -1022,6 +1058,8 @@ def encode_czs_streaming(
     H, W = wsi_reader.H, wsi_reader.W
     dz_um = float(wsi_reader.dz_um)
     macro_block_hw = max(tile_size, (macro_block_hw // tile_size) * tile_size)
+    # Clamp overview downsample factor on gigapixel whole slides so Layer 0 stays <=4096 px (<50 MB RAM, inside libwebp 16,383 px limit!)
+    overview_div = max(overview_div, int(math.ceil(max(H, W) / 4096.0)))
 
     # Pass 1: Constant-memory whole-slide overview & per-Z white-point calibration
     ov_raw_small, i0_per_z_u8 = wsi_reader.build_downsampled_overview(div=overview_div, block_hw=max(512, macro_block_hw))
@@ -1179,7 +1217,7 @@ def encode_czs_streaming(
                         mid_chroma = mid_max.astype(np.int16) - mid.min(axis=-1).astype(np.int16)
                         ink_cand = (mid_max < 18) & (mid_chroma < 10)
                         if np.count_nonzero(ink_cand) >= 12000:
-                            ink_cand = ndimage.binary_opening(ink_cand, structure=np.ones((5, 5)))
+                            ink_cand = fast_binary_open_close_2d(ink_cand, k_open=5, k_close=1)
                             lbl_i, n_ic = ndimage.label(ink_cand)
                             if n_ic > 0:
                                 win_ink_mask = np.zeros((bh, bw), dtype=bool)
@@ -1197,7 +1235,7 @@ def encode_czs_streaming(
                                         })
                                         win_ink_mask[ys_i, xs_i] |= sub
                                 if win_ink_mask.any():
-                                    dil = ndimage.binary_dilation(win_ink_mask, iterations=4)
+                                    dil = fast_binary_dilate_2d(win_ink_mask, k=3, iterations=4)
                                     win_stack[:, dil, :] = i0_u8[None, None, :]
                                     oy0_i, oy1_i = by0 // overview_div, min(ov_h, (by0 + bh) // overview_div)
                                     ox0_i, ox1_i = bx0 // overview_div, min(ov_w, (bx0 + bw) // overview_div)
@@ -1371,7 +1409,26 @@ def encode_czs_streaming(
                         for lty, ltx, tid, tier, blob in pool.map(_route_and_encode_tile_job, edge_jobs):
                             encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
                 elif non_glass_jobs:
-                    for lty, ltx, tid, tier, blob in pool.map(_route_and_encode_tile_job, non_glass_jobs):
+                    # Fast Z == 1 single-plane / EDOF vectorized WebP path (zero Gaussian blurs or per-tile zlib overhead!)
+                    def _enc_z1_fast(jb):
+                        lty_j, ltx_j, tid_j, sub_j = jb[0], jb[1], jb[2], jb[3]
+                        th_j, tw_j = sub_j.shape[1], sub_j.shape[2]
+                        gh_j = max(2, int(math.ceil(th_j / grid_div)))
+                        gw_j = max(2, int(math.ceil(tw_j / grid_div)))
+                        zc_j = zlib.compress(b"\x00" * (gh_j * gw_j), level=6)
+                        sh_tile = jb[6]
+                        sb_j = io.BytesIO()
+                        Image.fromarray(sh_tile).save(sb_j, format="WEBP", quality=webp_q, method=0)
+                        sw_j = sb_j.getvalue()
+                        s_hat_j = np.asarray(Image.open(io.BytesIO(sw_j)).convert("RGB"), dtype=np.uint8)
+                        if _max_block32_rmse_across_z(sub_j, s_hat_j[None], block=32) > tier1_block32_rmse_max:
+                            sb_hq = io.BytesIO()
+                            Image.fromarray(sh_tile).save(sb_hq, format="WEBP", quality=96, method=0)
+                            sw_j = sb_hq.getvalue()
+                        return (lty_j, ltx_j, tid_j, 1, struct.pack("<HBB", len(zc_j), gh_j, gw_j) + zc_j + sw_j)
+
+                    z1_res = list(pool.map(_enc_z1_fast, non_glass_jobs)) if len(non_glass_jobs) >= 8 else [_enc_z1_fast(j) for j in non_glass_jobs]
+                    for lty, ltx, tid, tier, blob in z1_res:
                         encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
 
                 # Record synchronous `tile_tiers` / `win_tiers` immediately and dispatch lock-free HEVC futures!
@@ -1487,6 +1544,16 @@ def encode_czs_streaming(
                         "tier": int(tile_tiers[ty0_o : ty1_o + 1, tx0_o : tx1_o + 1].max()),
                         "tiles": [int(ty * ntx + tx) for ty in range(ty0_o, ty1_o + 1) for tx in range(tx0_o, tx1_o + 1)],
                     })
+
+                if len(ml_objects) > 6000:
+                    # Bounded streaming compaction (<1.5 MB RAM even on 1,000,000-cell solid tissue slides)
+                    ml_objects.sort(key=lambda o: (1.5 if o["tier"] == 2 else 0.0) + o["peak_od"], reverse=True)
+                    top_ml = ml_objects[:1536]
+                    tail_ml = ml_objects[1536:]
+                    ref_ml = tail_ml[:: max(1, len(tail_ml) // 512)][:512]
+                    ml_objects = top_ml + ref_ml
+                    for idx_m, obj_m in enumerate(ml_objects):
+                        obj_m["id"] = idx_m
 
                 if window_hook is not None:
                     code_obj = getattr(window_hook, "__code__", None)

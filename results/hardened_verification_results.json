@@ -22,7 +22,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "Zeiss_Axioscan7_CZI": {
@@ -30,7 +30,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "Olympus_Evident_VSI_ETS": {
@@ -38,7 +38,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "DICOM_Supp145_WSI": {
@@ -46,7 +46,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "Philips_UFS_iSyntax": {
@@ -54,14 +54,14 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "Hologic_Genius_EDOF_TIF": {
         "detected_vendor": "Hologic Genius Digital Diagnostics (.tif)",
         "planes": 1,
         "stream_psnr_db": 99.0,
-        "czs_kb": 6.6,
+        "czs_kb": 6.7,
         "cellpack_kb": 324.9,
         "phi_leaks": 0
       }
@@ -85,7 +85,7 @@
   "artifact_guard_and_mil_gpu": {
     "quarantined_artifacts_detected": 2,
     "max_artifact_mil_attention": 0.0,
-    "cross_scanner_stain_cosine_sim": 0.9993,
+    "cross_scanner_stain_cosine_sim": 0.9999,
     "gpu_device": "AMD Radeon RX 7900 XTX",
     "post_test_vram_mb": 140.0
   },
