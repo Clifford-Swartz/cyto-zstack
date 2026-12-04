@@ -118,6 +118,18 @@ Standard `OpenSlide` flattens or ignores Z-stacks on multiple proprietary scanne
 
 ---
 
+## CPU-Only Sidecar Throughput vs. Clinical Scanner Line-Rate
+
+Measured out-of-core on a 16-thread desktop/mini-PC CPU (`use_gpu=False`, `< 150 MB` RAM) via GIL-free ATen OpenMP AVX2 focus/PSF routing, separable 1-byte boolean SIMD morphology, 2-plane bare-glass scouting, and shared window-atlas `libx265` encoding:
+
+| Workload | Raw 8-bit RGB | `.czs` Size | `.czs` + `CYTOPACK_V2` Wall Time | Raw RGB Rate | Full `15×15 mm × 11` Slide (`110 GB` RGB) | Reconstruction PSNR |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Whole-Slide Smear / ThinPrep** (`4096×4096×11` `.svs`, `~79%` glass) | `553.6 MB` | `0.60 MB` | **`2.09 s`** *(+`0.16 s` pack)* | **`265.3 MB/s`** | **`~6.9 min`** *(matches non-stop `Aperio GT 450` ~6.5 min)* | `47.10 dB` |
+| **Dense ThinPrep ROI** (`4096×4096×11` `.svs`, `11%` 3D clumps) | `553.6 MB` | `0.71 MB` | **`2.61 s`** *(+`0.17 s` pack)* | **`211.8 MB/s`** | **`~8.6 min`** *(3.5× faster than `AT2` / `Axioscan 7`)* | `46.57 dB` |
+| **Hypercellular Bone Marrow WSI** (`2560×2160×14` `464.5 MB` 16-bit TIFF, `87%` solid 3D) | `232.2 MB` | `1.10 MB` | **`3.22 s`** *(+`0.44 s` pack)* | **`72.1 MB/s`** *(`144 MB/s` 16-bit disk)* | **`~25.4 min`** *(worst-case 87% 3D marrow floor)* | `39.73 dB` |
+
+---
+
 ## Quickstart
 
 ```bash

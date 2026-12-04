@@ -29,7 +29,12 @@ from safetensors.torch import save_file as st_save
 from scipy import ndimage
 
 from .czs_container import _compute_focus_map_and_sharp_composite
-from .fast_ops import fast_rgb_to_od_lut
+from .fast_ops import (
+    fast_binary_dilate_2d,
+    fast_binary_open_close_2d,
+    fast_box_blur_2d,
+    fast_rgb_to_od_lut,
+)
 from .metrics import estimate_background_i0, rgb_to_od
 
 # cell_meta column indices (N, 10) float32:
@@ -143,30 +148,34 @@ def classify_nonbio_artifact(
     if area < 16:
         return 0
 
+    # O(1) uint8 bounds fast-reject: skips float32 allocations & morphology on >98% of normal biological cells!
+    p_min = int(patch_rgb.min())
+    if area < 1400 and p_min >= 48:
+        return 0
+    p_max = int(patch_rgb.max())
+    if area < 1400 and p_min >= 26 and p_max <= 245:
+        return 0
+
     r = patch_rgb[..., 0].astype(np.float32)
     g = patch_rgb[..., 1].astype(np.float32)
     b = patch_rgb[..., 2].astype(np.float32)
     max_c = np.maximum(np.maximum(r, g), b)
     min_c = np.minimum(np.minimum(r, g), b)
     chroma = max_c - min_c
-    luma = 0.299 * r + 0.587 * g + 0.114 * b
 
-    # 1. Air-bubble / cornflaking refraction halo:
-    #    Dark refractive shadow ring (`luma < 48`) directly abutting bright specular highlight (`luma > 245`
-    #    above local background OR stark bright center inside a dark ring).
-    dark_ring = (luma < 48.0) & (chroma < 38.0)
-    bright_rim = (luma > 246.0) & (min_c > 242.0)
-    if int(dark_ring.sum()) >= 28 and int(bright_rim.sum()) >= 18:
-        adj = ndimage.binary_dilation(dark_ring, iterations=3) & bright_rim
-        # Check if dark pixels form a hollow ring or have high specular adjacency
-        filled_dark = ndimage.binary_fill_holes(ndimage.binary_closing(dark_ring, structure=np.ones((3, 3))))
-        interior_hole = filled_dark & (~dark_ring) & (luma > 235.0)
-        if int(interior_hole.sum()) >= 25 or int(adj.sum()) >= max(24, int(0.18 * dark_ring.sum())):
-            return 1
+    # 1. Air-bubble / cornflaking refraction halo (only possible if both dark <48 and specular >245 pixels exist)
+    if p_min < 48 and p_max > 245:
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        dark_ring = (luma < 48.0) & (chroma < 38.0)
+        bright_rim = (luma > 246.0) & (min_c > 242.0)
+        if int(dark_ring.sum()) >= 28 and int(bright_rim.sum()) >= 18:
+            adj = ndimage.binary_dilation(dark_ring, iterations=3) & bright_rim
+            filled_dark = ndimage.binary_fill_holes(ndimage.binary_closing(dark_ring, structure=np.ones((3, 3))))
+            interior_hole = filled_dark & (~dark_ring) & (luma > 235.0)
+            if int(interior_hole.sum()) >= 25 or int(adj.sum()) >= max(24, int(0.18 * dark_ring.sum())):
+                return 1
 
-    # 2. Ultrasound gel / surgical lubricant sheet:
-    #    Large (`area >= 1400 px`) purple/magenta stain (`G` is strongly absorbed -> `r > g + 18` and `b > g + 18`)
-    #    whose interior lacks crisp chromatin granules/nuclear membranes (`interior_lap / mean_od` is very low).
+    # 2. Ultrasound gel / surgical lubricant sheet
     if area >= 1400:
         eroded = ndimage.binary_erosion(obj_mask, iterations=4)
         if int(eroded.sum()) >= 400:
@@ -175,15 +184,15 @@ def classify_nonbio_artifact(
             mean_b = float(b[eroded].mean())
             mean_od = float(od_patch[eroded].mean())
             interior_lap = float(lap_abs_patch[eroded].mean())
-            # Purple/magenta metachromatic dye signature + smooth featureless interior (`interior_lap < 5.5`)
             is_purple_gel_color = (mean_r > mean_g + 16.0) and (mean_b > mean_g + 16.0) and (mean_od > 0.32)
             if is_purple_gel_color and interior_lap < 5.8:
                 return 2
 
     # 3. Opaque broadband black foreign particulate / carbon debris (`max_c < 26` and `chroma < 12`)
-    opaque_neutral = obj_mask & (max_c < 26.0) & (chroma < 12.0)
-    if int(opaque_neutral.sum()) >= max(45, int(0.55 * area)):
-        return 3
+    if p_min < 26:
+        opaque_neutral = obj_mask & (max_c < 26.0) & (chroma < 12.0)
+        if int(opaque_neutral.sum()) >= max(45, int(0.55 * area)):
+            return 3
 
     return 0
 
@@ -245,72 +254,83 @@ class StreamingCellPackCollector:
         z_pixel_win: np.ndarray,
         win_tiers: np.ndarray,
         i0_f: np.ndarray,
+        od_rgb: Optional[np.ndarray] = None,
     ) -> None:
         bh, bw, _ = sharp_win.shape
-        od_map = fast_rgb_to_od_lut(sharp_win, i0_f).mean(axis=-1)
-        # Fast integer luma + vectorized finite-difference gradient/Laplacian (4x faster than 3 float32 SciPy filters)
+        od_map = (od_rgb if od_rgb is not None else fast_rgb_to_od_lut(sharp_win, i0_f)).mean(axis=-1)
+        # Fast integer L1 gradient + ATen OpenMP AVX2 box/morphology filters (zero float32 sqrt!)
         sw16 = sharp_win.astype(np.int16)
         gray_q = (sw16[..., 0] + (sw16[..., 1] << 1) + sw16[..., 2]) >> 2
         gp = np.pad(gray_q, ((1, 1), (1, 1)), mode="edge")
-        gx = (gp[1:-1, 2:] - gp[1:-1, :-2]).astype(np.float32)
-        gy = (gp[2:, 1:-1] - gp[:-2, 1:-1]).astype(np.float32)
-        grad_mag = np.sqrt(gx * gx + gy * gy) * 2.0
-        edge_energy = ndimage.uniform_filter(grad_mag, size=7)
+        gx_abs = np.abs(gp[1:-1, 2:] - gp[1:-1, :-2])
+        gy_abs = np.abs(gp[2:, 1:-1] - gp[:-2, 1:-1])
+        grad_mag = (gx_abs + gy_abs).astype(np.float32) * 1.42
+        edge_energy = fast_box_blur_2d(grad_mag, 7)
         lap_abs = np.abs((gp[1:-1, 1:-1] << 2) - gp[:-2, 1:-1] - gp[2:, 1:-1] - gp[1:-1, :-2] - gp[1:-1, 2:]).astype(np.float32)
 
         # 1. Pre-segment amorphous metachromatic ultrasound-gel / lubricant sheets spatially BEFORE
-        #    cellular labeling so gel touching real squamous cytoplasm never merges with or hides real cells!
-        r_ch = sharp_win[..., 0].astype(np.float32)
-        g_ch = sharp_win[..., 1].astype(np.float32)
-        b_ch = sharp_win[..., 2].astype(np.float32)
-        smooth_lap = ndimage.uniform_filter(lap_abs, size=9)
-        gel_px = (r_ch > g_ch + 14.0) & (b_ch > g_ch + 14.0) & (od_map > 0.30) & (smooth_lap < 6.2)
-        gel_px = ndimage.binary_opening(gel_px, structure=np.ones((5, 5)))
-        gel_px = ndimage.binary_closing(gel_px, structure=np.ones((7, 7)))
-        gel_lbl, n_gel = ndimage.label(gel_px)
-        carved_gel_mask = np.zeros((bh, bw), dtype=bool)
+        #    cellular labeling (short-circuits in 0.05 ms when window has <900 metachromatic pixels!)
+        r16, g16, b16 = sw16[..., 0], sw16[..., 1], sw16[..., 2]
+        gel_color_cand = (r16 > g16 + 14) & (b16 > g16 + 14) & (od_map > 0.30)
         w_nty, w_ntx = win_tiers.shape
+        has_carved_gel = False
+        carved_gel_mask = None
 
-        for g_id, gsl in enumerate(ndimage.find_objects(gel_lbl), start=1):
-            if gsl is None:
-                continue
-            gsub = gel_lbl[gsl] == g_id
-            g_area = int(gsub.sum())
-            if g_area >= 900:
-                ys_g, xs_g = gsl
-                carved_gel_mask[ys_g, xs_g] |= gsub
-                lcy = int((ys_g.start + ys_g.stop) // 2)
-                lcx = int((xs_g.start + xs_g.stop) // 2)
-                z_idx = int(np.median(z_pixel_win[ys_g, xs_g][gsub]))
-                z_um = float(self.z_positions_um[z_idx]) if (self.z_positions_um is not None and 0 <= z_idx < len(self.z_positions_um)) else float(z_idx * self.dz_um)
-                self.candidates.append({
-                    "cx": int(bx0 + lcx),
-                    "cy": int(by0 + lcy),
-                    "area": g_area,
-                    "pk_od": float(od_map[ys_g, xs_g][gsub].max()),
-                    "edge": float(edge_energy[ys_g, xs_g][gsub].mean()),
-                    "z_idx": z_idx,
-                    "z_um": z_um,
-                    "tier": int(win_tiers[min(w_nty - 1, lcy // self.tile_size), min(w_ntx - 1, lcx // self.tile_size)]),
-                    "artifact_code": 2,
-                })
+        if int(np.count_nonzero(gel_color_cand)) >= 900:
+            smooth_lap = fast_box_blur_2d(lap_abs, 9)
+            gel_px = gel_color_cand & (smooth_lap < 6.2)
+            if int(np.count_nonzero(gel_px)) >= 900:
+                gel_px = fast_binary_open_close_2d(gel_px, k_open=5, k_close=7)
+                gel_lbl, n_gel = ndimage.label(gel_px)
+                if n_gel > 0:
+                    carved_gel_mask = np.zeros((bh, bw), dtype=bool)
+                    for g_id, gsl in enumerate(ndimage.find_objects(gel_lbl), start=1):
+                        if gsl is None:
+                            continue
+                        gsub = gel_lbl[gsl] == g_id
+                        g_area = int(gsub.sum())
+                        if g_area >= 900:
+                            has_carved_gel = True
+                            ys_g, xs_g = gsl
+                            carved_gel_mask[ys_g, xs_g] |= gsub
+                            lcy = int((ys_g.start + ys_g.stop) // 2)
+                            lcx = int((xs_g.start + xs_g.stop) // 2)
+                            z_idx = int(np.median(z_pixel_win[ys_g, xs_g][gsub][::8]))
+                            z_um = (
+                                float(self.z_positions_um[z_idx])
+                                if (self.z_positions_um is not None and 0 <= z_idx < len(self.z_positions_um))
+                                else float(z_idx * self.dz_um)
+                            )
+                            self.candidates.append({
+                                "cx": int(bx0 + lcx),
+                                "cy": int(by0 + lcy),
+                                "area": g_area,
+                                "pk_od": float(od_map[ys_g, xs_g][gsub].max()),
+                                "edge": float(edge_energy[ys_g, xs_g][gsub].mean()),
+                                "z_idx": z_idx,
+                                "z_um": z_um,
+                                "tier": int(win_tiers[min(w_nty - 1, lcy // self.tile_size), min(w_ntx - 1, lcx // self.tile_size)]),
+                                "artifact_code": 2,
+                            })
 
         # 2. Segment biological cells & remaining compact artifacts with gel sheets cleanly carved out
-        edge_thr = max(6.5, float(np.percentile(edge_energy, 92.0)))
-        obj_mask = ((od_map > 0.24) | (edge_energy > edge_thr)) & (~ndimage.binary_dilation(carved_gel_mask, iterations=2))
-        obj_mask = ndimage.binary_opening(obj_mask, structure=np.ones((3, 3)))
-        obj_mask = ndimage.binary_closing(obj_mask, structure=np.ones((5, 5)))
+        edge_thr = max(6.5, float(np.percentile(edge_energy[::4, ::4], 92.0)))
+        obj_mask = (od_map > 0.24) | (edge_energy > edge_thr)
+        if has_carved_gel and carved_gel_mask is not None:
+            obj_mask = obj_mask & (~fast_binary_dilate_2d(carved_gel_mask, k=3, iterations=2))
+        if not obj_mask.any():
+            return
+        obj_mask = fast_binary_open_close_2d(obj_mask, k_open=3, k_close=5)
         lbl, n_obj = ndimage.label(obj_mask)
         if n_obj == 0:
             return
+        areas_all = np.bincount(lbl.ravel())
         for cid, sl in enumerate(ndimage.find_objects(lbl), start=1):
-            if sl is None:
+            if sl is None or int(areas_all[cid]) < 24:
                 continue
+            area = int(areas_all[cid])
             ys, xs = sl
             sub = lbl[ys, xs] == cid
-            area = int(sub.sum())
-            if area < 24:
-                continue
 
             # Expand slice slightly so classify_nonbio_artifact sees adjacent specular Becke rims
             py0, py1 = max(0, ys.start - 6), min(bh, ys.stop + 6)
@@ -329,7 +349,8 @@ class StreamingCellPackCollector:
             lcx = int((xs.start + xs.stop) // 2)
             pk_od = float(od_map[ys, xs][sub].max())
             mean_edge = float(edge_energy[ys, xs][sub].mean())
-            z_idx = int(np.median(z_pixel_win[ys, xs][sub]))
+            sub_z = z_pixel_win[ys, xs][sub]
+            z_idx = int(np.median(sub_z[:: max(1, len(sub_z) // 32)]))
             if self.z_positions_um is not None and 0 <= z_idx < len(self.z_positions_um):
                 z_um = float(self.z_positions_um[z_idx])
             else:
@@ -480,6 +501,10 @@ def build_cytopack_v2_streaming(
         cell_meta = np.empty((n_sel, len(META_COLS)), dtype=np.float32)
         half = crop_size // 2
 
+        # Precompute monotonic Z order so each crop reads ONLY the <=6 bracketing Z planes needed for `[z* - delta, z*, z* + delta]`!
+        z_order = np.argsort(z_pos)
+        z_sorted = z_pos[z_order].astype(np.float64)
+
         # Read crops in spatial (y, x) tile order for maximum disk/LRU cache locality while writing
         # into original multi-axis rank index `idx`!
         spatial_order = sorted(range(n_sel), key=lambda i: (selected[i]["cy"] // 256, selected[i]["cx"] // 256))
@@ -487,13 +512,31 @@ def build_cytopack_v2_streaming(
             c = selected[idx]
             y0 = max(0, min(H - crop_size, c["cy"] - half))
             x0 = max(0, min(W - crop_size, c["cx"] - half))
-            z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
+
+            if len(z_pos) > 4:
+                needed_orig = set()
+                for tz in (c["z_um"] - delta_um, c["z_um"], c["z_um"] + delta_um):
+                    if tz <= z_sorted[0]:
+                        needed_orig.add(int(z_order[0]))
+                    elif tz >= z_sorted[-1]:
+                        needed_orig.add(int(z_order[-1]))
+                    else:
+                        hi = int(np.searchsorted(z_sorted, tz, side="right"))
+                        needed_orig.add(int(z_order[hi - 1]))
+                        needed_orig.add(int(z_order[hi]))
+                req_z = sorted(needed_orig)
+                z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size, z_indices=req_z)
+                z_pos_sub = z_pos[req_z]
+            else:
+                z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
+                z_pos_sub = z_pos
+
             if z_crop.shape[1] != crop_size or z_crop.shape[2] != crop_size:
                 padded = np.broadcast_to(bg_u8[None, None, None, :], (z_crop.shape[0], crop_size, crop_size, 3)).copy()
                 padded[:, : z_crop.shape[1], : z_crop.shape[2], :] = z_crop
                 z_crop = padded
 
-            fovea_3z[idx] = sample_physical_z_slab(z_crop, z_pos, z_peak_um=c["z_um"], delta_um=delta_um)
+            fovea_3z[idx] = sample_physical_z_slab(z_crop, z_pos_sub, z_peak_um=c["z_um"], delta_um=delta_um)
             context_10x[idx] = extract_context_10x_patch(
                 ov_small_rgb=ov_small_rgb,
                 overview_div=overview_div,

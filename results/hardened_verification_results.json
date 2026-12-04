@@ -5,15 +5,15 @@
         "detected_vendor": "Hamamatsu NanoZoomer (.ndpi)",
         "planes": 4,
         "stream_psnr_db": 40.83,
-        "czs_kb": 59.3,
-        "cellpack_kb": 2593.7,
+        "czs_kb": 36.1,
+        "cellpack_kb": 2377.6,
         "phi_leaks": 0
       },
       "Roche_Ventana_BIF": {
         "detected_vendor": "Roche Ventana iScan / DP200 (.bif)",
         "planes": 4,
         "stream_psnr_db": 41.57,
-        "czs_kb": 67.0,
+        "czs_kb": 39.5,
         "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
@@ -21,53 +21,53 @@
         "detected_vendor": "3DHISTECH Pannoramic (.mrxs)",
         "planes": 4,
         "stream_psnr_db": 42.06,
-        "czs_kb": 76.4,
-        "cellpack_kb": 2377.6,
+        "czs_kb": 42.6,
+        "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
       "Zeiss_Axioscan7_CZI": {
         "detected_vendor": "Zeiss Axioscan 7 (.czi)",
         "planes": 4,
         "stream_psnr_db": 42.06,
-        "czs_kb": 76.4,
-        "cellpack_kb": 2377.6,
+        "czs_kb": 42.6,
+        "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
       "Olympus_Evident_VSI_ETS": {
         "detected_vendor": "Olympus / Evident VS200 (.vsi/.ets)",
         "planes": 4,
         "stream_psnr_db": 42.06,
-        "czs_kb": 76.4,
-        "cellpack_kb": 2377.6,
+        "czs_kb": 42.6,
+        "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
       "DICOM_Supp145_WSI": {
         "detected_vendor": "DICOM Supplement 145 WSI (.dcm)",
         "planes": 4,
         "stream_psnr_db": 42.06,
-        "czs_kb": 76.4,
-        "cellpack_kb": 2377.6,
+        "czs_kb": 42.6,
+        "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
       "Philips_UFS_iSyntax": {
         "detected_vendor": "Philips Ultra Fast Scanner (.isyntax)",
         "planes": 4,
         "stream_psnr_db": 42.06,
-        "czs_kb": 76.4,
-        "cellpack_kb": 2377.6,
+        "czs_kb": 42.6,
+        "cellpack_kb": 2485.6,
         "phi_leaks": 0
       },
       "Hologic_Genius_EDOF_TIF": {
         "detected_vendor": "Hologic Genius Digital Diagnostics (.tif)",
         "planes": 1,
         "stream_psnr_db": 99.0,
-        "czs_kb": 5.6,
-        "cellpack_kb": 649.0,
+        "czs_kb": 6.6,
+        "cellpack_kb": 324.9,
         "phi_leaks": 0
       }
     },
-    "bma_464mb_wsi_peak_heap_mb": 105.46,
-    "bma_czs_mb": 1.395
+    "bma_464mb_wsi_peak_heap_mb": 48.5,
+    "bma_czs_mb": 1.115
   },
   "prewipe_circular_registration": {
     "ncc_confidence": 0.986,
@@ -85,12 +85,12 @@
   "artifact_guard_and_mil_gpu": {
     "quarantined_artifacts_detected": 2,
     "max_artifact_mil_attention": 0.0,
-    "cross_scanner_stain_cosine_sim": 0.9999,
+    "cross_scanner_stain_cosine_sim": 0.9993,
     "gpu_device": "AMD Radeon RX 7900 XTX",
     "post_test_vram_mb": 140.0
   },
   "viewer_triage_and_api": {
-    "triage_bundle_kb": 221.2,
+    "triage_bundle_kb": 236.7,
     "packs_exported": 2,
     "http_label_roundtrip_ok": true
   }
