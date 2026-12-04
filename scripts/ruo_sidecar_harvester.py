@@ -47,7 +47,7 @@ def ingest_one_slide(
     default_dz_um: float = 1.0,
     prewipe_macro_path: Optional[Path] = None,
     quiet_seconds: float = 0.2,
-    macro_block_hw: int = 512,
+    macro_block_hw: int = 1024,
     max_bio_crops: int = 192,
     purge_source: bool = False,
 ) -> Dict:

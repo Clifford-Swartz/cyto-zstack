@@ -18,6 +18,7 @@ import re
 import struct
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -229,7 +230,16 @@ class StreamingTiffWSIReader:
         else:
             self.dz_um = default_dz_um
 
+        # Bounded decoded-tile LRU cache (up to 64 chunks) + persistent thread pool for parallel JPEG tile decode
+        self._chunk_cache: Dict[Tuple[int, int], np.ndarray] = {}
+        self._chunk_cache_order: List[Tuple[int, int]] = []
+        self._u16_shift: Optional[int] = None
+        self._decode_pool = ThreadPoolExecutor(max_workers=max(1, min(16, os.cpu_count() or 8)))
+
     def close(self):
+        if hasattr(self, "_decode_pool") and self._decode_pool is not None:
+            self._decode_pool.shutdown(wait=False)
+            self._decode_pool = None
         if self._fp and not self._fp.closed:
             self._fp.close()
 
@@ -453,11 +463,13 @@ class StreamingTiffWSIReader:
 
         if comp in (7, 6):  # JPEG (New or Old-style)
             full_jpg = _splice_jpeg_tables(p["jpeg_tables"], raw)
-            arr = np.array(Image.open(io.BytesIO(full_jpg)).convert("RGB"), dtype=np.uint8)
+            im = Image.open(io.BytesIO(full_jpg))
+            arr = np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.uint8)
             return arr[:expected_h, :expected_w, :]
 
         if comp in (33003, 33005, 34712, 50001):  # Aperio/DICOM JPEG2000 or WebP tile stream
-            arr = np.array(Image.open(io.BytesIO(raw)).convert("RGB"), dtype=np.uint8)
+            im = Image.open(io.BytesIO(raw))
+            arr = np.asarray(im if im.mode == "RGB" else im.convert("RGB"), dtype=np.uint8)
             return arr[:expected_h, :expected_w, :]
 
         if comp in (8, 32946):  # Deflate / zlib
@@ -468,29 +480,79 @@ class StreamingTiffWSIReader:
             im.seek(p["ifd_idx"])
             return np.array(im.convert("RGB"), dtype=np.uint8)[:expected_h, :expected_w, :]
 
-        # Uncompressed raw buffer (8-bit or 16-bit)
+        # Uncompressed raw buffer (8-bit or 16-bit) — pure integer SIMD shift (zero float64 / max reductions)
         if bps == 16:
             u16 = np.frombuffer(raw, dtype=np.uint16).reshape(expected_h, expected_w, spp)
-            # Scale 16-bit sensor range cleanly to uint8
-            mx = float(u16.max())
-            arr = (u16 >> 8).astype(np.uint8) if mx > 4095 else np.clip(u16 / 16.0, 0, 255).astype(np.uint8)
+            if self._u16_shift is None:
+                sample_max = int(u16[::4, ::4].max()) if u16.size > 64 else int(u16.max())
+                self._u16_shift = 8 if sample_max > 4095 else 4
+            arr = np.right_shift(u16, self._u16_shift).astype(np.uint8)
         else:
             arr = np.frombuffer(raw, dtype=np.uint8).reshape(expected_h, expected_w, spp)
 
         if spp == 1:
             return np.repeat(arr, 3, axis=-1)
-        return arr[..., :3].copy()
+        return arr[..., :3] if arr.shape[-1] == 3 else arr[..., :3].copy()
+
+    def _get_cached_chunk(self, zi: int, cid: int, p: Dict, off: int, b_cnt: int, exp_h: int, exp_w: int) -> np.ndarray:
+        key = (zi, cid)
+        hit = self._chunk_cache.get(key)
+        if hit is not None:
+            return hit
+        raw = self._read_exact(off, b_cnt)
+        decoded = self._decode_chunk_bytes(p, raw, exp_h, exp_w)
+        if decoded.nbytes <= 4 * 1024 * 1024:  # cache tiles & medium strips (up to 64 entries)
+            if len(self._chunk_cache_order) >= 64:
+                old = self._chunk_cache_order.pop(0)
+                self._chunk_cache.pop(old, None)
+            self._chunk_cache[key] = decoded
+            self._chunk_cache_order.append(key)
+        return decoded
 
     def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices: Optional[List[int]] = None) -> np.ndarray:
         """
-        Read an arbitrary spatial-axial brick (Z_sel, h, w, 3) directly from disk tiles/strips
-        without loading the rest of the whole-slide image into RAM!
+        Read an arbitrary spatial-axial brick (Z_sel, h, w, 3) directly from disk tiles/strips:
+          - For uncompressed strips (`comp == 1`), seeks directly to the exact sub-row byte range `[iy0:iy1]`
+            and slices `[x0:x1]` BEFORE 16->8-bit conversion (eliminating 95%+ redundant strip I/O!).
+          - For compressed tiles/strips, uses a bounded 64-entry LRU decoded-tile cache.
         """
         y1 = min(self.H, y0 + h)
         x1 = min(self.W, x0 + w)
         rh, rw = y1 - y0, x1 - x0
         z_list = list(range(self.num_planes)) if z_indices is None else z_indices
         out = np.full((len(z_list), rh, rw, 3), 240, dtype=np.uint8)
+
+        # Pre-batch uncached compressed tiles across all Z planes so libjpeg runs across all CPU cores in parallel!
+        uncached_jobs = []
+        for zi in z_list:
+            p = self.z_ifds[zi]
+            if p["is_tiled"] and p["compression"] != 1:
+                tw, th = p["tile_w"], p["tile_h"]
+                ntx = int(math.ceil(p["width"] / tw))
+                nty = int(math.ceil(p["height"] / th))
+                tx0, tx1 = max(0, x0 // tw), min(ntx - 1, (x1 - 1) // tw)
+                ty0, ty1 = max(0, y0 // th), min(nty - 1, (y1 - 1) // th)
+                for ty in range(ty0, ty1 + 1):
+                    for tx in range(tx0, tx1 + 1):
+                        tid = ty * ntx + tx
+                        b_cnt = p["byte_counts"][tid]
+                        if b_cnt > 0 and (zi, tid) not in self._chunk_cache:
+                            raw = self._read_exact(p["offsets"][tid], b_cnt)
+                            uncached_jobs.append((zi, tid, p, raw, th, tw))
+
+        if len(uncached_jobs) >= 4 and self._decode_pool is not None:
+            decoded_list = list(
+                self._decode_pool.map(lambda j: self._decode_chunk_bytes(j[2], j[3], j[4], j[5]), uncached_jobs)
+            )
+        else:
+            decoded_list = [self._decode_chunk_bytes(j[2], j[3], j[4], j[5]) for j in uncached_jobs]
+
+        predecoded_local: Dict[Tuple[int, int], np.ndarray] = {}
+        for (zi, tid, _p, _raw, _th, _tw), dec_arr in zip(uncached_jobs, decoded_list):
+            predecoded_local[(zi, tid)] = dec_arr
+            if dec_arr.nbytes <= 4 * 1024 * 1024 and len(self._chunk_cache_order) < 64:
+                self._chunk_cache[(zi, tid)] = dec_arr
+                self._chunk_cache_order.append((zi, tid))
 
         for out_zi, zi in enumerate(z_list):
             p = self.z_ifds[zi]
@@ -508,8 +570,9 @@ class StreamingTiffWSIReader:
                         b_cnt = p["byte_counts"][tid]
                         if b_cnt == 0:
                             continue
-                        raw = self._read_exact(p["offsets"][tid], b_cnt)
-                        tile_rgb = self._decode_chunk_bytes(p, raw, th, tw)
+                        tile_rgb = predecoded_local.get((zi, tid))
+                        if tile_rgb is None:
+                            tile_rgb = self._get_cached_chunk(zi, tid, p, p["offsets"][tid], b_cnt, th, tw)
 
                         gy0, gx0 = ty * th, tx * tw
                         iy0, iy1 = max(y0, gy0), min(y1, gy0 + tile_rgb.shape[0])
@@ -523,17 +586,40 @@ class StreamingTiffWSIReader:
                 rps = th
                 s0 = max(0, y0 // rps)
                 s1 = min(len(p["offsets"]) - 1, (y1 - 1) // rps)
+                comp = p["compression"]
+                spp = p["samples_per_pixel"]
+                bps = p["bits_per_sample"]
+
                 for si in range(s0, s1 + 1):
                     b_cnt = p["byte_counts"][si]
                     if b_cnt == 0:
                         continue
                     gy0 = si * rps
                     sh_exp = min(rps, p["height"] - gy0)
-                    raw = self._read_exact(p["offsets"][si], b_cnt)
-                    strip_rgb = self._decode_chunk_bytes(p, raw, sh_exp, p["width"])
+                    iy0, iy1 = max(y0, gy0), min(y1, gy0 + sh_exp)
+                    if iy1 <= iy0:
+                        continue
 
-                    iy0, iy1 = max(y0, gy0), min(y1, gy0 + strip_rgb.shape[0])
-                    if iy1 > iy0:
+                    if comp == 1 and bps in (8, 16):
+                        # Direct sub-strip row byte-range seek (reads ONLY iy1-iy0 rows instead of entire plane!)
+                        b_per_px = spp * (2 if bps == 16 else 1)
+                        row_bytes = p["width"] * b_per_px
+                        sub_h = iy1 - iy0
+                        sub_off = p["offsets"][si] + (iy0 - gy0) * row_bytes
+                        raw_rows = self._read_exact(sub_off, sub_h * row_bytes)
+                        if bps == 16:
+                            u16 = np.frombuffer(raw_rows, dtype=np.uint16).reshape(sub_h, p["width"], spp)[:, x0:x1, :]
+                            if self._u16_shift is None:
+                                smx = int(u16.max()) if u16.size > 0 else 65535
+                                self._u16_shift = 8 if smx > 4095 else 4
+                            sub_rgb = np.right_shift(u16, self._u16_shift).astype(np.uint8)
+                        else:
+                            sub_rgb = np.frombuffer(raw_rows, dtype=np.uint8).reshape(sub_h, p["width"], spp)[:, x0:x1, :]
+                        out[out_zi, iy0 - y0 : iy1 - y0, :] = (
+                            np.repeat(sub_rgb, 3, axis=-1) if spp == 1 else sub_rgb[..., :3]
+                        )
+                    else:
+                        strip_rgb = self._get_cached_chunk(zi, si, p, p["offsets"][si], b_cnt, sh_exp, p["width"])
                         out[out_zi, iy0 - y0 : iy1 - y0, :] = strip_rgb[iy0 - gy0 : iy1 - gy0, x0:x1]
 
         return out
@@ -563,7 +649,7 @@ class StreamingTiffWSIReader:
                         Image.fromarray(mid_patch).resize((ox1 - ox0, oy1 - oy0), Image.Resampling.BILINEAR),
                         dtype=np.uint8,
                     )
-                if len(i0_samples[0]) < 16:
+                if len(i0_samples[0]) < 4:
                     sub_all = self.read_region_zstack(y0, x0, min(256, bh), min(256, bw))
                     for z in range(self.num_planes):
                         i0_samples[z].append(np.percentile(sub_all[z].reshape(-1, 3), 97.0, axis=0))

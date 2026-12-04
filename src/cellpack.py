@@ -474,7 +474,11 @@ def build_cytopack_v2_streaming(
         cell_meta = np.empty((n_sel, len(META_COLS)), dtype=np.float32)
         half = crop_size // 2
 
-        for idx, c in enumerate(selected):
+        # Read crops in spatial (y, x) tile order for maximum disk/LRU cache locality while writing
+        # into original multi-axis rank index `idx`!
+        spatial_order = sorted(range(n_sel), key=lambda i: (selected[i]["cy"] // 256, selected[i]["cx"] // 256))
+        for idx in spatial_order:
+            c = selected[idx]
             y0 = max(0, min(H - crop_size, c["cy"] - half))
             x0 = max(0, min(W - crop_size, c["cx"] - half))
             z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
