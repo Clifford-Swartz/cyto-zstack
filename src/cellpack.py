@@ -1,0 +1,597 @@
+"""
+cellpack.py — CYTOPACK_V2 Dual-Scale (40x Fovea + 10x Context), Physical-µm Z-Slab,
+              Non-Biological Artifact Quarantine & Bethesda I Adequacy Guard
+
+Solves Section 3 & Section 4 Gotchas:
+  1. Physical-Micrometer Z-Slabs: Resamples [z_peak - 2.0 µm, z_peak, z_peak + 2.0 µm] in physical
+     depth along `z_positions_um`, eliminating scanner step-size (0.4 / 0.5 / 1.0 / 1.5 µm) coupling.
+  2. Dual-Scale Vision: Pairs every 96x96 40x foveal crop (24x24 µm chromatin/membrane detail) with a
+     co-centered 96x96 10x context patch (96x96 µm architectural honeycomb / papillary / background view).
+  3. Non-Biological Artifact Quarantine: Identifies and quarantines:
+       - Code 1: Air-bubble / xylene 'cornflaking' refraction rings (specular highlight rim + dark shadow halo)
+       - Code 2: Ultrasound gel / surgical lubricant sheets (large purple/magenta amorphous blobs lacking chromatin texture)
+       - Code 3: Opaque neutral-black foreign debris / glass scratch
+     Artifacts are quarantined (`artifact_flag = 1`) so they NEVER crowd out real malignant cells in Top-K
+     selection and are masked out of MIL malignancy pooling.
+  4. Bethesda I Adequacy Guard: Evaluates slide-wide non-artifact nucleated cell count and area density
+     to flag `UNSATISFACTORY_LOW_CELLULARITY` or `UNSATISFACTORY_OBSCURED_BY_ARTIFACT`.
+"""
+
+import json
+import math
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from PIL import Image
+from safetensors.torch import save_file as st_save
+from scipy import ndimage
+
+from .czs_container import _compute_focus_map_and_sharp_composite
+from .metrics import estimate_background_i0, rgb_to_od
+
+# cell_meta column indices (N, 10) float32:
+META_COLS = [
+    "cx",               # 0: global 40x X coordinate (px)
+    "cy",               # 1: global 40x Y coordinate (px)
+    "z_peak_um",        # 2: physical focal plane height (µm)
+    "tier",             # 3: CZS container tier (0, 1, 2)
+    "peak_od",          # 4: peak Beer-Lambert optical density
+    "edge_energy",      # 5: nuclear membrane / phase Sobel energy
+    "area_px",          # 6: segmented object area at 40x (px)
+    "axis_id",          # 7: 1=Hyperchrom/3D, 2=HypochromEdge, 3=LargeVacuole, 4=BenignRef, 5=ArtifactAudit
+    "artifact_flag",    # 8: 0=Biological, 1=Non-biological artifact (bubble/gel/debris)
+    "supervision_dot",  # 9: 1=Inside pre-wipe cytotech Sharpie ink dot ROI, else 0
+]
+
+
+def sample_physical_z_slab(
+    crop_zstack_rgb: np.ndarray,
+    z_positions_um: np.ndarray,
+    z_peak_um: float,
+    delta_um: float = 2.0,
+) -> np.ndarray:
+    """
+    Interpolate exact physical Z planes `[z_peak_um - delta_um, z_peak_um, z_peak_um + delta_um]`
+    from `(Z, H, W, 3)` uint8 stack along monotonic `z_positions_um` `(Z,)`.
+    Returns `(3, 3, H, W)` uint8 CHW slab invariant to scanner Z-step size!
+    """
+    Z, H, W, _ = crop_zstack_rgb.shape
+    if Z == 1:
+        chw = np.transpose(crop_zstack_rgb[0], (2, 0, 1))
+        return np.stack([chw, chw, chw], axis=0)
+
+    order = np.argsort(z_positions_um)
+    z_sorted = z_positions_um[order].astype(np.float64)
+    targets = [z_peak_um - delta_um, z_peak_um, z_peak_um + delta_um]
+
+    out = np.empty((3, 3, H, W), dtype=np.uint8)
+    for s_i, tz in enumerate(targets):
+        if tz <= z_sorted[0]:
+            plane = crop_zstack_rgb[order[0]]
+        elif tz >= z_sorted[-1]:
+            plane = crop_zstack_rgb[order[-1]]
+        else:
+            hi = int(np.searchsorted(z_sorted, tz, side="right"))
+            lo = hi - 1
+            z_lo, z_hi = z_sorted[lo], z_sorted[hi]
+            alpha = float((tz - z_lo) / max(z_hi - z_lo, 1e-6))
+            if alpha < 0.02:
+                plane = crop_zstack_rgb[order[lo]]
+            elif alpha > 0.98:
+                plane = crop_zstack_rgb[order[hi]]
+            else:
+                p0 = crop_zstack_rgb[order[lo]].astype(np.float32)
+                p1 = crop_zstack_rgb[order[hi]].astype(np.float32)
+                plane = np.clip(np.round((1.0 - alpha) * p0 + alpha * p1), 0, 255).astype(np.uint8)
+        out[s_i] = np.transpose(plane, (2, 0, 1))
+    return out
+
+
+def extract_context_10x_patch(
+    ov_small_rgb: np.ndarray,
+    overview_div: int,
+    cy_40x: int,
+    cx_40x: int,
+    out_size: int = 96,
+    bg_u8: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Extract a `out_size x out_size` 10x architectural context patch (`96x96 µm` at 4x overview)
+    co-centered on `(cy_40x, cx_40x)` with clean background padding at slide boundaries.
+    Returns `(3, out_size, out_size)` uint8.
+    """
+    oh, ow, _ = ov_small_rgb.shape
+    # If overview_div != 4, scale extraction window so context always spans 4 * out_size 40x pixels (96 µm)
+    span_ov = max(8, int(round((4.0 / max(1, overview_div)) * out_size)))
+    half = span_ov // 2
+    ocy = int(round(cy_40x / float(overview_div)))
+    ocx = int(round(cx_40x / float(overview_div)))
+
+    if bg_u8 is None:
+        bg_u8 = np.array([240, 240, 240], dtype=np.uint8)
+    canvas = np.broadcast_to(bg_u8[None, None, :], (span_ov, span_ov, 3)).copy()
+
+    sy0, sy1 = ocy - half, ocy - half + span_ov
+    sx0, sx1 = ocx - half, ocx - half + span_ov
+    iy0, iy1 = max(0, sy0), min(oh, sy1)
+    ix0, ix1 = max(0, sx0), min(ow, sx1)
+    if iy1 > iy0 and ix1 > ix0:
+        canvas[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0] = ov_small_rgb[iy0:iy1, ix0:ix1]
+
+    if span_ov != out_size:
+        canvas = np.array(Image.fromarray(canvas).resize((out_size, out_size), Image.Resampling.BILINEAR), dtype=np.uint8)
+    return np.transpose(canvas, (2, 0, 1))
+
+
+def classify_nonbio_artifact(
+    patch_rgb: np.ndarray,
+    obj_mask: np.ndarray,
+    od_patch: np.ndarray,
+    lap_abs_patch: np.ndarray,
+) -> int:
+    """
+    Inspect a candidate region in sharp composite space and return non-biological artifact code:
+      0 = Biological cell / cluster
+      1 = Air-bubble / xylene 'cornflaking' refraction artifact (bright specular Becke rim + dark ring)
+      2 = Ultrasound gel / surgical lubricant sheet (large magenta/purple amorphous blob with smooth interior)
+      3 = Opaque neutral-black foreign debris / unmasked carbon spec
+    """
+    area = int(obj_mask.sum())
+    if area < 16:
+        return 0
+
+    r = patch_rgb[..., 0].astype(np.float32)
+    g = patch_rgb[..., 1].astype(np.float32)
+    b = patch_rgb[..., 2].astype(np.float32)
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    chroma = max_c - min_c
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+    # 1. Air-bubble / cornflaking refraction halo:
+    #    Dark refractive shadow ring (`luma < 48`) directly abutting bright specular highlight (`luma > 245`
+    #    above local background OR stark bright center inside a dark ring).
+    dark_ring = (luma < 48.0) & (chroma < 38.0)
+    bright_rim = (luma > 246.0) & (min_c > 242.0)
+    if int(dark_ring.sum()) >= 28 and int(bright_rim.sum()) >= 18:
+        adj = ndimage.binary_dilation(dark_ring, iterations=3) & bright_rim
+        # Check if dark pixels form a hollow ring or have high specular adjacency
+        filled_dark = ndimage.binary_fill_holes(ndimage.binary_closing(dark_ring, structure=np.ones((3, 3))))
+        interior_hole = filled_dark & (~dark_ring) & (luma > 235.0)
+        if int(interior_hole.sum()) >= 25 or int(adj.sum()) >= max(24, int(0.18 * dark_ring.sum())):
+            return 1
+
+    # 2. Ultrasound gel / surgical lubricant sheet:
+    #    Large (`area >= 1400 px`) purple/magenta stain (`G` is strongly absorbed -> `r > g + 18` and `b > g + 18`)
+    #    whose interior lacks crisp chromatin granules/nuclear membranes (`interior_lap / mean_od` is very low).
+    if area >= 1400:
+        eroded = ndimage.binary_erosion(obj_mask, iterations=4)
+        if int(eroded.sum()) >= 400:
+            mean_r = float(r[eroded].mean())
+            mean_g = float(g[eroded].mean())
+            mean_b = float(b[eroded].mean())
+            mean_od = float(od_patch[eroded].mean())
+            interior_lap = float(lap_abs_patch[eroded].mean())
+            # Purple/magenta metachromatic dye signature + smooth featureless interior (`interior_lap < 5.5`)
+            is_purple_gel_color = (mean_r > mean_g + 16.0) and (mean_b > mean_g + 16.0) and (mean_od > 0.32)
+            if is_purple_gel_color and interior_lap < 5.8:
+                return 2
+
+    # 3. Opaque broadband black foreign particulate / carbon debris (`max_c < 26` and `chroma < 12`)
+    opaque_neutral = obj_mask & (max_c < 26.0) & (chroma < 12.0)
+    if int(opaque_neutral.sum()) >= max(45, int(0.55 * area)):
+        return 3
+
+    return 0
+
+
+def evaluate_bethesda_adequacy(
+    n_bio_cells: int,
+    n_artifacts: int,
+    slide_h_px: int,
+    slide_w_px: int,
+    pixel_size_um: float = 0.25,
+) -> Dict:
+    """
+    Evaluate specimen cellularity adequacy (Bethesda System Tier I guard):
+      - Scales expected minimum nucleated cell count smoothly from single/few-FOV research stacks
+        up to full 20 mm ThinPrep / smear WSIs (~800-5,000 squamous/nucleated cells).
+      - Also flags slides heavily obscured (>65%) by non-biological gel/bubble artifacts.
+    """
+    area_mm2 = (slide_h_px * pixel_size_um * 1e-3) * (slide_w_px * pixel_size_um * 1e-3)
+    # Bethesda ThinPrep threshold ~5,000 cells over ~314 mm^2 (~16 cells/mm^2), with floor of 15 for small FOVs
+    min_required = max(12, min(5000, int(round(area_mm2 * 16.0))))
+    total_found = n_bio_cells + n_artifacts
+    artifact_frac = float(n_artifacts / max(1, total_found))
+
+    if n_bio_cells < min_required:
+        status = "UNSATISFACTORY_LOW_CELLULARITY"
+    elif artifact_frac > 0.65 and n_artifacts >= 10:
+        status = "UNSATISFACTORY_OBSCURED_BY_ARTIFACT"
+    else:
+        status = "ADEQUATE"
+
+    return {
+        "adequacy_status": status,
+        "n_biological_cells": int(n_bio_cells),
+        "n_nonbio_artifacts": int(n_artifacts),
+        "artifact_fraction": round(artifact_frac, 4),
+        "scanned_area_mm2": round(area_mm2, 3),
+        "min_required_cells": int(min_required),
+    }
+
+
+class StreamingCellPackCollector:
+    """
+    Accumulates lightweight per-cell morphology & artifact descriptors (~200 bytes/cell)
+    across a 500+ GB WSI during `encode_czs_streaming`, then performs global 4-Axis Sieving
+    and extracts ONLY the winning dual-scale (`40x` physical `±2.0 µm` + `10x` context) crops!
+    """
+
+    def __init__(self, tile_size: int = 128, z_positions_um: Optional[np.ndarray] = None, dz_um: float = 1.0):
+        self.tile_size = tile_size
+        self.z_positions_um = z_positions_um
+        self.dz_um = dz_um
+        self.candidates: List[Dict] = []
+
+    def on_window(
+        self,
+        by0: int,
+        bx0: int,
+        sharp_win: np.ndarray,
+        z_pixel_win: np.ndarray,
+        win_tiers: np.ndarray,
+        i0_f: np.ndarray,
+    ) -> None:
+        bh, bw, _ = sharp_win.shape
+        od_map = rgb_to_od(sharp_win, i0_f).mean(axis=-1)
+        gray = sharp_win.mean(axis=-1).astype(np.float32)
+        grad_mag = np.sqrt(ndimage.sobel(gray, 0) ** 2 + ndimage.sobel(gray, 1) ** 2)
+        edge_energy = ndimage.uniform_filter(grad_mag, size=7)
+        lap_abs = np.abs(ndimage.laplace(gray))
+
+        # 1. Pre-segment amorphous metachromatic ultrasound-gel / lubricant sheets spatially BEFORE
+        #    cellular labeling so gel touching real squamous cytoplasm never merges with or hides real cells!
+        r_ch = sharp_win[..., 0].astype(np.float32)
+        g_ch = sharp_win[..., 1].astype(np.float32)
+        b_ch = sharp_win[..., 2].astype(np.float32)
+        smooth_lap = ndimage.uniform_filter(lap_abs, size=9)
+        gel_px = (r_ch > g_ch + 14.0) & (b_ch > g_ch + 14.0) & (od_map > 0.30) & (smooth_lap < 6.2)
+        gel_px = ndimage.binary_opening(gel_px, structure=np.ones((5, 5)))
+        gel_px = ndimage.binary_closing(gel_px, structure=np.ones((7, 7)))
+        gel_lbl, n_gel = ndimage.label(gel_px)
+        carved_gel_mask = np.zeros((bh, bw), dtype=bool)
+        w_nty, w_ntx = win_tiers.shape
+
+        for g_id, gsl in enumerate(ndimage.find_objects(gel_lbl), start=1):
+            if gsl is None:
+                continue
+            gsub = gel_lbl[gsl] == g_id
+            g_area = int(gsub.sum())
+            if g_area >= 900:
+                ys_g, xs_g = gsl
+                carved_gel_mask[ys_g, xs_g] |= gsub
+                lcy = int((ys_g.start + ys_g.stop) // 2)
+                lcx = int((xs_g.start + xs_g.stop) // 2)
+                z_idx = int(np.median(z_pixel_win[ys_g, xs_g][gsub]))
+                z_um = float(self.z_positions_um[z_idx]) if (self.z_positions_um is not None and 0 <= z_idx < len(self.z_positions_um)) else float(z_idx * self.dz_um)
+                self.candidates.append({
+                    "cx": int(bx0 + lcx),
+                    "cy": int(by0 + lcy),
+                    "area": g_area,
+                    "pk_od": float(od_map[ys_g, xs_g][gsub].max()),
+                    "edge": float(edge_energy[ys_g, xs_g][gsub].mean()),
+                    "z_idx": z_idx,
+                    "z_um": z_um,
+                    "tier": int(win_tiers[min(w_nty - 1, lcy // self.tile_size), min(w_ntx - 1, lcx // self.tile_size)]),
+                    "artifact_code": 2,
+                })
+
+        # 2. Segment biological cells & remaining compact artifacts with gel sheets cleanly carved out
+        edge_thr = max(6.5, float(np.percentile(edge_energy, 92.0)))
+        obj_mask = ((od_map > 0.24) | (edge_energy > edge_thr)) & (~ndimage.binary_dilation(carved_gel_mask, iterations=2))
+        obj_mask = ndimage.binary_opening(obj_mask, structure=np.ones((3, 3)))
+        obj_mask = ndimage.binary_closing(obj_mask, structure=np.ones((5, 5)))
+        lbl, n_obj = ndimage.label(obj_mask)
+        if n_obj == 0:
+            return
+        for cid, sl in enumerate(ndimage.find_objects(lbl), start=1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            sub = lbl[ys, xs] == cid
+            area = int(sub.sum())
+            if area < 24:
+                continue
+
+            # Expand slice slightly so classify_nonbio_artifact sees adjacent specular Becke rims
+            py0, py1 = max(0, ys.start - 6), min(bh, ys.stop + 6)
+            px0, px1 = max(0, xs.start - 6), min(bw, xs.stop + 6)
+            pad_mask = np.zeros((py1 - py0, px1 - px0), dtype=bool)
+            pad_mask[ys.start - py0 : ys.stop - py0, xs.start - px0 : xs.stop - px0] = sub
+
+            art_code = classify_nonbio_artifact(
+                patch_rgb=sharp_win[py0:py1, px0:px1],
+                obj_mask=pad_mask,
+                od_patch=od_map[py0:py1, px0:px1],
+                lap_abs_patch=lap_abs[py0:py1, px0:px1],
+            )
+
+            lcy = int((ys.start + ys.stop) // 2)
+            lcx = int((xs.start + xs.stop) // 2)
+            pk_od = float(od_map[ys, xs][sub].max())
+            mean_edge = float(edge_energy[ys, xs][sub].mean())
+            z_idx = int(np.median(z_pixel_win[ys, xs][sub]))
+            if self.z_positions_um is not None and 0 <= z_idx < len(self.z_positions_um):
+                z_um = float(self.z_positions_um[z_idx])
+            else:
+                z_um = float(z_idx * self.dz_um)
+
+            lty = min(w_nty - 1, lcy // self.tile_size)
+            ltx = min(w_ntx - 1, lcx // self.tile_size)
+            tier = int(win_tiers[lty, ltx])
+
+            self.candidates.append({
+                "cx": int(bx0 + lcx),
+                "cy": int(by0 + lcy),
+                "area": area,
+                "pk_od": pk_od,
+                "edge": mean_edge,
+                "z_idx": z_idx,
+                "z_um": z_um,
+                "tier": tier,
+                "artifact_code": art_code,
+            })
+
+    def select_sieved_candidates(
+        self,
+        max_bio_crops: int = 192,
+        max_audit_artifacts: int = 8,
+        mapped_dots: Optional[List[Dict]] = None,
+    ) -> List[Dict]:
+        """
+        Run 4-Axis Biological Morphology Sieve strictly on non-artifact (`artifact_code == 0`) cells,
+        quarantining artifacts (`artifact_code > 0`) into a separate bounded audit tail (`axis_id = 5`).
+        Also marks `supervision_dot = 1` on any cell inside a registered pre-wipe cytotech ink circle!
+        """
+        mapped_dots = mapped_dots or []
+        for c in self.candidates:
+            in_dot = 0
+            for d in mapped_dots:
+                dx = c["cx"] - d.get("wsi_40x_cx", -1e9)
+                dy = c["cy"] - d.get("wsi_40x_cy", -1e9)
+                rad = max(48.0, float(d.get("wsi_40x_radius_px", 96.0)))
+                if (dx * dx + dy * dy) <= (rad * rad):
+                    in_dot = 1
+                    break
+            c["supervision_dot"] = in_dot
+
+        bio = [c for c in self.candidates if c["artifact_code"] == 0]
+        arts = [c for c in self.candidates if c["artifact_code"] > 0]
+
+        used = set()
+        selected: List[Dict] = []
+
+        def _take(sorted_idxs: List[int], quota: int, axis_id: int):
+            cnt = 0
+            for i in sorted_idxs:
+                if i not in used and cnt < quota:
+                    used.add(i)
+                    item = dict(bio[i])
+                    item["axis_id"] = axis_id
+                    item["artifact_flag"] = 0
+                    selected.append(item)
+                    cnt += 1
+
+        if bio:
+            n_b = len(bio)
+            q1 = max(1, int(round(max_bio_crops * 0.35)))
+            q2 = max(1, int(round(max_bio_crops * 0.30)))
+            q3 = max(1, int(round(max_bio_crops * 0.20)))
+            q4 = max(1, max_bio_crops - q1 - q2 - q3)
+
+            # Axis 1: Hyperchromasia + Tier-2 3D clusters (+ bonus if inside cytotech pre-wipe supervision dot!)
+            _take(
+                sorted(
+                    range(n_b),
+                    key=lambda i: (2.0 * bio[i]["supervision_dot"]) + (1.0 if bio[i]["tier"] == 2 else 0.0) + bio[i]["pk_od"],
+                    reverse=True,
+                ),
+                q1,
+                axis_id=1,
+            )
+            # Axis 2: High nuclear membrane / groove edge contrast at pale/moderate OD ('Orphan Annie' PTC safety net)
+            _take(
+                sorted(range(n_b), key=lambda i: bio[i]["edge"] / (0.25 + bio[i]["pk_od"]), reverse=True),
+                q2,
+                axis_id=2,
+            )
+            # Axis 3: Giant / multinucleated / vacuolated cells
+            _take(sorted(range(n_b), key=lambda i: bio[i]["area"], reverse=True), q3, axis_id=3)
+            # Axis 4: Intra-slide normal baseline reference cells (used by ReferenceConditionedDualScale3DMIL!)
+            rem = [i for i in range(n_b) if i not in used]
+            if rem:
+                rng = np.random.default_rng(42)
+                rng.shuffle(rem)
+                _take(rem, q4, axis_id=4)
+
+        # Append bounded audit sample of quarantined non-biological artifacts (`axis_id=5, artifact_flag=1`)
+        if arts and max_audit_artifacts > 0:
+            arts_sorted = sorted(arts, key=lambda a: a["area"], reverse=True)[:max_audit_artifacts]
+            for a in arts_sorted:
+                item = dict(a)
+                item["axis_id"] = 5
+                item["artifact_flag"] = 1
+                selected.append(item)
+
+        return selected
+
+
+def build_cytopack_v2_streaming(
+    wsi_reader,
+    collector: StreamingCellPackCollector,
+    ov_small_rgb: np.ndarray,
+    overview_div: int,
+    i0_rgb: np.ndarray,
+    out_safetensors_path: Optional[Path] = None,
+    study_id: str = "CYTO_UNKNOWN",
+    mapped_dots: Optional[List[Dict]] = None,
+    ink_marks: Optional[List[Dict]] = None,
+    max_bio_crops: int = 192,
+    max_audit_artifacts: int = 8,
+    crop_size: int = 96,
+    delta_um: float = 2.0,
+) -> Dict:
+    """
+    Finalize a `CYTOPACK_V2` Dual-Scale + Physical-µm `.safetensors` Cell-Pack out-of-core
+    by reading ONLY the winning `<= 200` `96x96 x Z` patches from `wsi_reader` + `10x` context
+    from `ov_small_rgb`!
+    """
+    H, W = wsi_reader.H, wsi_reader.W
+    z_pos = wsi_reader.z_positions_um
+    bg_u8 = np.clip(np.round(i0_rgb), 180, 255).astype(np.uint8)
+
+    n_bio_total = sum(1 for c in collector.candidates if c["artifact_code"] == 0)
+    n_art_total = sum(1 for c in collector.candidates if c["artifact_code"] > 0)
+    adequacy = evaluate_bethesda_adequacy(n_bio_total, n_art_total, H, W)
+
+    selected = collector.select_sieved_candidates(
+        max_bio_crops=max_bio_crops,
+        max_audit_artifacts=max_audit_artifacts,
+        mapped_dots=mapped_dots,
+    )
+
+    if not selected:
+        fovea_3z = np.zeros((1, 3, 3, crop_size, crop_size), dtype=np.uint8)
+        context_10x = np.zeros((1, 3, crop_size, crop_size), dtype=np.uint8)
+        cell_meta = np.zeros((1, len(META_COLS)), dtype=np.float32)
+    else:
+        n_sel = len(selected)
+        fovea_3z = np.empty((n_sel, 3, 3, crop_size, crop_size), dtype=np.uint8)
+        context_10x = np.empty((n_sel, 3, crop_size, crop_size), dtype=np.uint8)
+        cell_meta = np.empty((n_sel, len(META_COLS)), dtype=np.float32)
+        half = crop_size // 2
+
+        for idx, c in enumerate(selected):
+            y0 = max(0, min(H - crop_size, c["cy"] - half))
+            x0 = max(0, min(W - crop_size, c["cx"] - half))
+            z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
+            if z_crop.shape[1] != crop_size or z_crop.shape[2] != crop_size:
+                padded = np.broadcast_to(bg_u8[None, None, None, :], (z_crop.shape[0], crop_size, crop_size, 3)).copy()
+                padded[:, : z_crop.shape[1], : z_crop.shape[2], :] = z_crop
+                z_crop = padded
+
+            fovea_3z[idx] = sample_physical_z_slab(z_crop, z_pos, z_peak_um=c["z_um"], delta_um=delta_um)
+            context_10x[idx] = extract_context_10x_patch(
+                ov_small_rgb=ov_small_rgb,
+                overview_div=overview_div,
+                cy_40x=c["cy"],
+                cx_40x=c["cx"],
+                out_size=crop_size,
+                bg_u8=bg_u8,
+            )
+            cell_meta[idx] = [
+                float(c["cx"]),
+                float(c["cy"]),
+                float(c["z_um"]),
+                float(c["tier"]),
+                float(c["pk_od"]),
+                float(c["edge"]),
+                float(c["area"]),
+                float(c["axis_id"]),
+                float(c["artifact_flag"]),
+                float(c["supervision_dot"]),
+            ]
+
+    fovea_3z = np.ascontiguousarray(fovea_3z)
+    context_10x = np.ascontiguousarray(context_10x)
+    cell_meta = np.ascontiguousarray(cell_meta)
+
+    header_meta = {
+        "format": "CYTOPACK_V2",
+        "study_id": study_id,
+        "physical_slab_offsets_um": json.dumps([-delta_um, 0.0, +delta_um]),
+        "meta_columns": json.dumps(META_COLS),
+        "adequacy": json.dumps(adequacy),
+        "mapped_prewipe_dots": json.dumps(mapped_dots or []),
+        "masked_coverslip_ink": json.dumps(ink_marks or []),
+    }
+
+    if out_safetensors_path is not None:
+        out_safetensors_path = Path(out_safetensors_path)
+        out_safetensors_path.parent.mkdir(parents=True, exist_ok=True)
+        st_save(
+            {
+                "fovea_3z": torch.from_numpy(fovea_3z),
+                "context_10x": torch.from_numpy(context_10x),
+                "cell_meta": torch.from_numpy(cell_meta),
+            },
+            str(out_safetensors_path),
+            metadata=header_meta,
+        )
+
+    return {
+        "fovea_3z": fovea_3z,
+        "context_10x": context_10x,
+        "cell_meta": cell_meta,
+        "adequacy": adequacy,
+        "metadata": header_meta,
+    }
+
+
+def build_cytopack_v2_from_array(
+    stack_rgb: np.ndarray,
+    tile_tiers: np.ndarray,
+    z_positions_um: Optional[np.ndarray] = None,
+    dz_um: float = 1.0,
+    tile_size: int = 128,
+    overview_div: int = 4,
+    out_safetensors_path: Optional[Path] = None,
+    study_id: str = "CYTO_ARRAY",
+    mapped_dots: Optional[List[Dict]] = None,
+    max_bio_crops: int = 192,
+    max_audit_artifacts: int = 8,
+    crop_size: int = 96,
+    delta_um: float = 2.0,
+) -> Dict:
+    """In-memory adapter matching `build_cytopack_v2_streaming` for numpy Z-stacks."""
+    Z, H, W, _ = stack_rgb.shape
+    if z_positions_um is None:
+        z_positions_um = np.arange(Z, dtype=np.float32) * float(dz_um)
+
+    class _ArrayReaderAdapter:
+        def __init__(self, arr: np.ndarray, z_pos: np.ndarray, dz: float):
+            self.arr = arr
+            self.Z, self.H, self.W, _ = arr.shape
+            self.num_planes = self.Z
+            self.z_positions_um = z_pos
+            self.dz_um = dz
+
+        def read_region_zstack(self, y0: int, x0: int, h: int, w: int, z_indices=None):
+            sub = self.arr[:, y0 : min(self.H, y0 + h), x0 : min(self.W, x0 + w), :]
+            return sub if z_indices is None else sub[z_indices]
+
+    i0_f = estimate_background_i0(stack_rgb[:, :: max(1, H // 512), :: max(1, W // 512), :]).astype(np.float32)
+    sharp_rgb, z_pixel, _ = _compute_focus_map_and_sharp_composite(stack_rgb, grid_step=16)
+    ov_h, ov_w = max(16, H // overview_div), max(16, W // overview_div)
+    ov_small = np.array(Image.fromarray(sharp_rgb).resize((ov_w, ov_h), Image.Resampling.BICUBIC), dtype=np.uint8)
+
+    collector = StreamingCellPackCollector(tile_size=tile_size, z_positions_um=z_positions_um, dz_um=dz_um)
+    collector.on_window(0, 0, sharp_rgb, z_pixel, tile_tiers, i0_f)
+    adapter = _ArrayReaderAdapter(stack_rgb, z_positions_um, dz_um)
+    return build_cytopack_v2_streaming(
+        wsi_reader=adapter,
+        collector=collector,
+        ov_small_rgb=ov_small,
+        overview_div=overview_div,
+        i0_rgb=i0_f,
+        out_safetensors_path=out_safetensors_path,
+        study_id=study_id,
+        mapped_dots=mapped_dots,
+        max_bio_crops=max_bio_crops,
+        max_audit_artifacts=max_audit_artifacts,
+        crop_size=crop_size,
+        delta_um=delta_um,
+    )

@@ -1,0 +1,80 @@
+{
+  "isbi_17vols_cohort": {
+    "n_volumes": 17,
+    "dimensions": "1024 x 1024 x 20 @ 1.0 um",
+    "mean_raw_mb": 62.91,
+    "mean_clinical_wsi_jpeg_kb": 2126.6,
+    "mean_monolithic_hevc_kb": 299.7,
+    "mean_czs_kb": 221.5,
+    "frame004_wsi_jpeg_kb": 1828.7,
+    "frame004_czs_kb": 157.6,
+    "frame004_psnr_all_db": 41.45,
+    "frame004_psnr_nuc_db": 41.77,
+    "ratio_vs_wsi_jpeg": 9.6,
+    "ratio_vs_raw": 277.3,
+    "mean_psnr_all_db": 40.75,
+    "mean_z_focus_mae_um": 0.98,
+    "gt_nuclei_total_8vols": 314,
+    "gt_nuclei_retained_in_tier12": 314,
+    "gt_nuclei_retention_pct": 100.0,
+    "gt_nuclei_indexed_in_footer": 314,
+    "gt_nuclei_ml_recall_pct": 100.0,
+    "gt_overlapping_nuclei": 176,
+    "gt_overlapping_in_tier2": 148
+  },
+  "ucl_bone_marrow_cohort": [
+    {
+      "id": "UCL_BMA/bm-aml/pos005_1 (Acute Myeloid Leukemia)",
+      "dimensions": "2560 x 2160 x 14 @ 0.5 um",
+      "tiff_16bit_mb": 464.49,
+      "raw_rgb8_mb": 232.24,
+      "clinical_wsi_jpeg_mb": 9.58,
+      "czs_mb": 1.451,
+      "ratio_vs_wsi_jpeg": 6.6,
+      "ratio_vs_tiff": 320.0,
+      "psnr_db": 39.18,
+      "z_focus_mae_um": 0.345,
+      "nucleated_cells_indexed": 161
+    },
+    {
+      "id": "UCL_BMA/bm-nhl/pos003_3 (Non-Hodgkin Lymphoma)",
+      "dimensions": "2560 x 2160 x 14 @ 0.5 um",
+      "tiff_16bit_mb": 464.49,
+      "raw_rgb8_mb": 232.24,
+      "clinical_wsi_jpeg_mb": 10.13,
+      "czs_mb": 1.494,
+      "ratio_vs_wsi_jpeg": 6.78,
+      "ratio_vs_tiff": 311.0,
+      "psnr_db": 40.68,
+      "z_focus_mae_um": 0.53,
+      "nucleated_cells_indexed": 438
+    }
+  ],
+  "multi_fov_smear_2gb": {
+    "dimensions": "4096 x 8192 x 20 (32 FOVs, 18.75% cellular FOVs / 81.25% real camera glass)",
+    "raw_mb": 2013.27,
+    "clinical_wsi_jpeg_mb": 32.52,
+    "czs_sparse_smear_mb": 1.32,
+    "czs_hypercellular_95pct_mb": 9.08,
+    "ml_cellpack_safetensors_mb": 4.42,
+    "sparse_ratio_vs_wsi_jpeg": 24.6,
+    "sparse_ratio_vs_raw": 1525.2,
+    "sparse_tier_counts": {
+      "tier0_glass": 1772,
+      "tier1_monolayer": 118,
+      "tier2_3d_brick": 158,
+      "total_tiles": 2048
+    },
+    "sparse_psnr_db": 44.11,
+    "sparse_encode_sec": 72.73,
+    "indexed_nucleated_objects": 390,
+    "rx7900xtx_bf16_train_step_ms": {
+      "wsi_20layer_jpeg_ms": 2933.1,
+      "czs_on_the_fly_hevc_seek_ms": 26622.1,
+      "precut_safetensors_cellpack_ms": 38.7,
+      "speedup_cellpack_vs_wsi": 75.8,
+      "epoch_10k_slides_wsi_hours": 8.15,
+      "epoch_10k_slides_cellpack_minutes": 6.45
+    }
+  }
+}

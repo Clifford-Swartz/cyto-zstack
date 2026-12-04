@@ -1,0 +1,276 @@
+[
+  {
+    "slug": "cccid_hsil",
+    "title": "HSIL Dysplastic Cluster (Pap, 11 planes @ 1.0 \u00b5m)",
+    "H": 384,
+    "W": 384,
+    "Z": 11,
+    "dz_um": 1.0,
+    "obs_indices": [
+      1,
+      5,
+      9
+    ],
+    "bytes": {
+      "raw_rgb": 4866048,
+      "jpeg_q85": 206910,
+      "hevc_444": 68988,
+      "edof_2d": 27208,
+      "sparse_hevc_plus_otf": 25026,
+      "od_3dgs": 4871
+    },
+    "metrics": {
+      "hevc_444": {
+        "psnr_whole_db": 40.45,
+        "psnr_cell_db": 38.13,
+        "psnr_nucleus_db": 37.13,
+        "ssim_nucleus": 0.9841,
+        "chromatin_hf_corr": 0.6356,
+        "z_peak_mae_um": 0.188,
+        "z_peak_within_1step_pct": 96.7
+      },
+      "edof_2d": {
+        "psnr_whole_db": 26.68,
+        "psnr_cell_db": 23.36,
+        "psnr_nucleus_db": 21.13,
+        "ssim_nucleus": 0.606,
+        "chromatin_hf_corr": 0.2783,
+        "z_peak_mae_um": 3.958,
+        "z_peak_within_1step_pct": 19.8
+      },
+      "sparse_otf_heldout": {
+        "psnr_whole_db": 32.95,
+        "psnr_cell_db": 29.81,
+        "psnr_nucleus_db": 27.7,
+        "ssim_nucleus": 0.8717,
+        "chromatin_hf_corr": 0.2914,
+        "z_peak_mae_um": 0.851,
+        "z_peak_within_1step_pct": 86.7
+      },
+      "sparse_linear_heldout": {
+        "psnr_whole_db": 32.0,
+        "psnr_cell_db": 28.78,
+        "psnr_nucleus_db": 26.77,
+        "ssim_nucleus": 0.8357,
+        "chromatin_hf_corr": 0.2553,
+        "z_peak_mae_um": 0.937,
+        "z_peak_within_1step_pct": 80.9
+      },
+      "od_3dgs_heldout": {
+        "psnr_whole_db": 24.27,
+        "psnr_cell_db": 21.66,
+        "psnr_nucleus_db": 21.83,
+        "ssim_nucleus": 0.6919,
+        "chromatin_hf_corr": 0.1597,
+        "z_peak_mae_um": 1.993,
+        "z_peak_within_1step_pct": 61.0
+      }
+    }
+  },
+  {
+    "slug": "cccid_scc",
+    "title": "SCC Malignant Cluster (Pap, 11 planes @ 1.0 \u00b5m)",
+    "H": 384,
+    "W": 384,
+    "Z": 11,
+    "dz_um": 1.0,
+    "obs_indices": [
+      1,
+      5,
+      9
+    ],
+    "bytes": {
+      "raw_rgb": 4866048,
+      "jpeg_q85": 274397,
+      "hevc_444": 81637,
+      "edof_2d": 32857,
+      "sparse_hevc_plus_otf": 35837,
+      "od_3dgs": 2821
+    },
+    "metrics": {
+      "hevc_444": {
+        "psnr_whole_db": 38.9,
+        "psnr_cell_db": 38.55,
+        "psnr_nucleus_db": 39.53,
+        "ssim_nucleus": 0.9775,
+        "chromatin_hf_corr": 0.4035,
+        "z_peak_mae_um": 0.49,
+        "z_peak_within_1step_pct": 90.4
+      },
+      "edof_2d": {
+        "psnr_whole_db": 24.86,
+        "psnr_cell_db": 24.35,
+        "psnr_nucleus_db": 27.06,
+        "ssim_nucleus": 0.7181,
+        "chromatin_hf_corr": 0.2035,
+        "z_peak_mae_um": 2.326,
+        "z_peak_within_1step_pct": 46.2
+      },
+      "sparse_otf_heldout": {
+        "psnr_whole_db": 32.62,
+        "psnr_cell_db": 32.45,
+        "psnr_nucleus_db": 35.26,
+        "ssim_nucleus": 0.9226,
+        "chromatin_hf_corr": 0.2524,
+        "z_peak_mae_um": 1.283,
+        "z_peak_within_1step_pct": 74.7
+      },
+      "sparse_linear_heldout": {
+        "psnr_whole_db": 32.52,
+        "psnr_cell_db": 32.04,
+        "psnr_nucleus_db": 34.64,
+        "ssim_nucleus": 0.9134,
+        "chromatin_hf_corr": 0.2884,
+        "z_peak_mae_um": 1.444,
+        "z_peak_within_1step_pct": 61.8
+      },
+      "od_3dgs_heldout": {
+        "psnr_whole_db": 22.02,
+        "psnr_cell_db": 21.81,
+        "psnr_nucleus_db": 26.63,
+        "ssim_nucleus": 0.7261,
+        "chromatin_hf_corr": 0.0265,
+        "z_peak_mae_um": 3.93,
+        "z_peak_within_1step_pct": 29.6
+      }
+    }
+  },
+  {
+    "slug": "isbi_overlap",
+    "title": "Overlapping Cervical Clump (ISBI, 20 planes @ 1.0 \u00b5m)",
+    "H": 512,
+    "W": 512,
+    "Z": 20,
+    "dz_um": 1.0,
+    "obs_indices": [
+      1,
+      7,
+      13,
+      18
+    ],
+    "bytes": {
+      "raw_rgb": 15728640,
+      "jpeg_q85": 423099,
+      "hevc_444": 85182,
+      "edof_2d": 28046,
+      "sparse_hevc_plus_otf": 28944,
+      "od_3dgs": 2621
+    },
+    "metrics": {
+      "hevc_444": {
+        "psnr_whole_db": 44.0,
+        "psnr_cell_db": 41.61,
+        "psnr_nucleus_db": 41.67,
+        "ssim_nucleus": 0.9703,
+        "chromatin_hf_corr": 0.3611,
+        "z_peak_mae_um": 0.714,
+        "z_peak_within_1step_pct": 90.2
+      },
+      "edof_2d": {
+        "psnr_whole_db": 32.7,
+        "psnr_cell_db": 29.71,
+        "psnr_nucleus_db": 27.24,
+        "ssim_nucleus": 0.7983,
+        "chromatin_hf_corr": 0.2217,
+        "z_peak_mae_um": 8.927,
+        "z_peak_within_1step_pct": 0.5
+      },
+      "sparse_otf_heldout": {
+        "psnr_whole_db": 41.33,
+        "psnr_cell_db": 38.89,
+        "psnr_nucleus_db": 38.24,
+        "ssim_nucleus": 0.9522,
+        "chromatin_hf_corr": 0.2592,
+        "z_peak_mae_um": 1.328,
+        "z_peak_within_1step_pct": 69.0
+      },
+      "sparse_linear_heldout": {
+        "psnr_whole_db": 41.44,
+        "psnr_cell_db": 38.67,
+        "psnr_nucleus_db": 37.78,
+        "ssim_nucleus": 0.9505,
+        "chromatin_hf_corr": 0.2522,
+        "z_peak_mae_um": 1.786,
+        "z_peak_within_1step_pct": 43.5
+      },
+      "od_3dgs_heldout": {
+        "psnr_whole_db": 28.73,
+        "psnr_cell_db": 26.66,
+        "psnr_nucleus_db": 24.79,
+        "ssim_nucleus": 0.7358,
+        "chromatin_hf_corr": 0.059,
+        "z_peak_mae_um": 4.649,
+        "z_peak_within_1step_pct": 21.7
+      }
+    }
+  },
+  {
+    "slug": "ucl_bma_nhl",
+    "title": "Bone Marrow Aspirate NHL (14 planes @ 0.5 \u00b5m)",
+    "H": 512,
+    "W": 512,
+    "Z": 14,
+    "dz_um": 0.5,
+    "obs_indices": [
+      1,
+      5,
+      8,
+      12
+    ],
+    "bytes": {
+      "raw_rgb": 11010048,
+      "jpeg_q85": 401647,
+      "hevc_444": 54711,
+      "edof_2d": 34356,
+      "sparse_hevc_plus_otf": 27064,
+      "od_3dgs": 3196
+    },
+    "metrics": {
+      "hevc_444": {
+        "psnr_whole_db": 41.41,
+        "psnr_cell_db": 41.49,
+        "psnr_nucleus_db": 43.7,
+        "ssim_nucleus": 0.9885,
+        "chromatin_hf_corr": 0.0223,
+        "z_peak_mae_um": 0.535,
+        "z_peak_within_1step_pct": 83.5
+      },
+      "edof_2d": {
+        "psnr_whole_db": 24.0,
+        "psnr_cell_db": 23.94,
+        "psnr_nucleus_db": 26.27,
+        "ssim_nucleus": 0.8578,
+        "chromatin_hf_corr": 0.0317,
+        "z_peak_mae_um": 2.056,
+        "z_peak_within_1step_pct": 36.8
+      },
+      "sparse_otf_heldout": {
+        "psnr_whole_db": 27.69,
+        "psnr_cell_db": 27.72,
+        "psnr_nucleus_db": 29.41,
+        "ssim_nucleus": 0.9626,
+        "chromatin_hf_corr": 0.0203,
+        "z_peak_mae_um": 1.029,
+        "z_peak_within_1step_pct": 65.2
+      },
+      "sparse_linear_heldout": {
+        "psnr_whole_db": 28.39,
+        "psnr_cell_db": 28.35,
+        "psnr_nucleus_db": 29.24,
+        "ssim_nucleus": 0.9657,
+        "chromatin_hf_corr": 0.0987,
+        "z_peak_mae_um": 1.08,
+        "z_peak_within_1step_pct": 60.2
+      },
+      "od_3dgs_heldout": {
+        "psnr_whole_db": 26.11,
+        "psnr_cell_db": 26.07,
+        "psnr_nucleus_db": 28.02,
+        "ssim_nucleus": 0.9405,
+        "chromatin_hf_corr": 0.0085,
+        "z_peak_mae_um": 3.084,
+        "z_peak_within_1step_pct": 22.1
+      }
+    }
+  }
+]

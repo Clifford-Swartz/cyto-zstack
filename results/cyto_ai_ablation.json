@@ -1,0 +1,171 @@
+{
+  "n_stacks": 1159,
+  "n_unique_slides": 169,
+  "mean_orig_jpeg_kb": 168.25,
+  "mean_sparse3_hevc_kb": 22.28,
+  "rungs": {
+    "rung1_vit16_mid": {
+      "acc_4class": 0.7696,
+      "macro_f1": 0.708,
+      "stain_shift_acc_4class": 0.5884,
+      "stain_shift_macro_f1": 0.5119,
+      "hsil_plus_auroc": 0.9486,
+      "stain_shift_hsil_auroc": 0.842,
+      "hsil_sens_at_95spec": 0.7662,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.9444,
+      "glandular_3d_cluster_vs_adeno_acc": 0.8023,
+      "hard_mimics_vs_hsil_auroc": 0.9467,
+      "mcnemar_p_vs_rung1": 1.0,
+      "mcnemar_p_vs_rung2_edof": 0.24292283198051137
+    },
+    "rung2_vit16_edof": {
+      "acc_4class": 0.7817,
+      "macro_f1": 0.7218,
+      "stain_shift_acc_4class": 0.5781,
+      "stain_shift_macro_f1": 0.5077,
+      "hsil_plus_auroc": 0.9487,
+      "stain_shift_hsil_auroc": 0.8258,
+      "hsil_sens_at_95spec": 0.7755,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.946,
+      "glandular_3d_cluster_vs_adeno_acc": 0.7907,
+      "hard_mimics_vs_hsil_auroc": 0.9404,
+      "mcnemar_p_vs_rung1": 0.24292283198051137,
+      "mcnemar_p_vs_rung2_edof": 1.0
+    },
+    "rung3_fovea_rgb_edof": {
+      "acc_4class": 0.8464,
+      "macro_f1": 0.8079,
+      "stain_shift_acc_4class": 0.4478,
+      "stain_shift_macro_f1": 0.3826,
+      "hsil_plus_auroc": 0.965,
+      "stain_shift_hsil_auroc": 0.7369,
+      "hsil_sens_at_95spec": 0.8287,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.8587,
+      "glandular_3d_cluster_vs_adeno_acc": 0.7791,
+      "hard_mimics_vs_hsil_auroc": 0.9583,
+      "mcnemar_p_vs_rung1": 6.281591937857457e-09,
+      "mcnemar_p_vs_rung2_edof": 1.5564803144029444e-06
+    },
+    "rung4_fovea_unmix_edof": {
+      "acc_4class": 0.7774,
+      "macro_f1": 0.7136,
+      "stain_shift_acc_4class": 0.7049,
+      "stain_shift_macro_f1": 0.6294,
+      "hsil_plus_auroc": 0.9551,
+      "stain_shift_hsil_auroc": 0.8929,
+      "hsil_sens_at_95spec": 0.7801,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.8958,
+      "glandular_3d_cluster_vs_adeno_acc": 0.8256,
+      "hard_mimics_vs_hsil_auroc": 0.9356,
+      "mcnemar_p_vs_rung1": 0.6283375482150056,
+      "mcnemar_p_vs_rung2_edof": 0.8066703070631569
+    },
+    "rung5_cyto3d_11p": {
+      "acc_4class": 0.805,
+      "macro_f1": 0.7567,
+      "stain_shift_acc_4class": 0.7161,
+      "stain_shift_macro_f1": 0.6327,
+      "hsil_plus_auroc": 0.9585,
+      "stain_shift_hsil_auroc": 0.8976,
+      "hsil_sens_at_95spec": 0.8102,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.8729,
+      "glandular_3d_cluster_vs_adeno_acc": 0.7907,
+      "hard_mimics_vs_hsil_auroc": 0.9432,
+      "mcnemar_p_vs_rung1": 0.011099807431134824,
+      "mcnemar_p_vs_rung2_edof": 0.0992234659599745
+    },
+    "rung6_cyto3d_sparse3p": {
+      "acc_4class": 0.7998,
+      "macro_f1": 0.7431,
+      "stain_shift_acc_4class": 0.7161,
+      "stain_shift_macro_f1": 0.6327,
+      "hsil_plus_auroc": 0.9587,
+      "stain_shift_hsil_auroc": 0.8976,
+      "hsil_sens_at_95spec": 0.8472,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.9083,
+      "glandular_3d_cluster_vs_adeno_acc": 0.8256,
+      "hard_mimics_vs_hsil_auroc": 0.9423,
+      "mcnemar_p_vs_rung1": 0.03373037903465604,
+      "mcnemar_p_vs_rung2_edof": 0.21740606879237953
+    },
+    "rung5_cyto3d_11p_v2": {
+      "acc_4class": 0.8136,
+      "macro_f1": 0.7629,
+      "stain_shift_acc_4class": 0.6713,
+      "stain_shift_macro_f1": 0.5829,
+      "hsil_plus_auroc": 0.9618,
+      "stain_shift_hsil_auroc": 0.8413,
+      "hsil_sens_at_95spec": 0.8449,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.856,
+      "glandular_3d_cluster_vs_adeno_acc": 0.7558,
+      "hard_mimics_vs_hsil_auroc": 0.9421
+    },
+    "rung6_cyto3d_sparse3p_v2": {
+      "acc_4class": 0.8024,
+      "macro_f1": 0.7466,
+      "stain_shift_acc_4class": 0.6713,
+      "stain_shift_macro_f1": 0.5829,
+      "hsil_plus_auroc": 0.9611,
+      "stain_shift_hsil_auroc": 0.8413,
+      "hsil_sens_at_95spec": 0.8148,
+      "glandular_3d_cluster_vs_adeno_auroc": 0.8696,
+      "glandular_3d_cluster_vs_adeno_acc": 0.7791,
+      "hard_mimics_vs_hsil_auroc": 0.944
+    }
+  },
+  "stacked_benign_test": {
+    "rung1_vit16_mid": {
+      "total_benign_pairs": 200,
+      "false_positives": 37,
+      "fp_rate_pct": 18.5,
+      "mean_false_malignancy_prob": 0.2532
+    },
+    "rung2_vit16_edof": {
+      "total_benign_pairs": 200,
+      "false_positives": 39,
+      "fp_rate_pct": 19.5,
+      "mean_false_malignancy_prob": 0.2619
+    },
+    "rung4_fovea_unmix_edof": {
+      "total_benign_pairs": 200,
+      "false_positives": 23,
+      "fp_rate_pct": 11.5,
+      "mean_false_malignancy_prob": 0.1799
+    },
+    "rung5_cyto3d_11p": {
+      "total_benign_pairs": 200,
+      "false_positives": 28,
+      "fp_rate_pct": 14.0,
+      "mean_false_malignancy_prob": 0.2936
+    },
+    "rung5_cyto3d_v2": {
+      "total_benign_pairs": 200,
+      "false_positives": 40,
+      "fp_rate_pct": 20.0,
+      "mean_false_malignancy_prob": 0.2844
+    }
+  },
+  "needle_mil_test": {
+    "3_in_500_0.6pct": {
+      "mean_pool_auroc": 0.5063,
+      "mean_pool_sens95": 3.6,
+      "softmax_abmil_auroc": 0.5162,
+      "softmax_abmil_sens95": 10.8,
+      "uncalibrated_topk_auroc": 0.6043,
+      "uncalibrated_topk_sens95": 12.0,
+      "self_cal_topk_sieve_auroc": 0.7848,
+      "self_cal_topk_sieve_sens95": 46.0
+    },
+    "1_in_500_0.2pct": {
+      "mean_pool_auroc": 0.4918,
+      "mean_pool_sens95": 5.2,
+      "softmax_abmil_auroc": 0.5042,
+      "softmax_abmil_sens95": 9.2,
+      "uncalibrated_topk_auroc": 0.6151,
+      "uncalibrated_topk_sens95": 11.2,
+      "self_cal_topk_sieve_auroc": 0.7228,
+      "self_cal_topk_sieve_sens95": 35.2
+    }
+  },
+  "elapsed_sec": 1492.0
+}

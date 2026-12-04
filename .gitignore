@@ -1,0 +1,17 @@
+# Large downloaded public benchmark datasets at repo root (keep viewer/data/ tracked for GitHub Pages!)
+/data/
+
+# Scratch & transient test outputs
+results/harvester_test/
+results/hardened_test_artifacts/
+viewer/data/bootstrap_labels.json
+*.tmp
+*.docx
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
