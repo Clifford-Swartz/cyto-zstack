@@ -501,8 +501,8 @@ class StreamingTiffWSIReader:
             return hit
         raw = self._read_exact(off, b_cnt)
         decoded = self._decode_chunk_bytes(p, raw, exp_h, exp_w)
-        if decoded.nbytes <= 4 * 1024 * 1024:  # cache tiles & medium strips (up to 64 entries)
-            if len(self._chunk_cache_order) >= 64:
+        if decoded.nbytes <= 4 * 1024 * 1024:  # cache tiles & medium strips (up to 400 entries ~75 MB)
+            if len(self._chunk_cache_order) >= 400:
                 old = self._chunk_cache_order.pop(0)
                 self._chunk_cache.pop(old, None)
             self._chunk_cache[key] = decoded
@@ -550,7 +550,10 @@ class StreamingTiffWSIReader:
         predecoded_local: Dict[Tuple[int, int], np.ndarray] = {}
         for (zi, tid, _p, _raw, _th, _tw), dec_arr in zip(uncached_jobs, decoded_list):
             predecoded_local[(zi, tid)] = dec_arr
-            if dec_arr.nbytes <= 4 * 1024 * 1024 and len(self._chunk_cache_order) < 64:
+            if dec_arr.nbytes <= 4 * 1024 * 1024:
+                if len(self._chunk_cache_order) >= 400:
+                    old = self._chunk_cache_order.pop(0)
+                    self._chunk_cache.pop(old, None)
                 self._chunk_cache[(zi, tid)] = dec_arr
                 self._chunk_cache_order.append((zi, tid))
 

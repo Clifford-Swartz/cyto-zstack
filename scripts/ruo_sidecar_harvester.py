@@ -50,6 +50,7 @@ def ingest_one_slide(
     macro_block_hw: int = 1024,
     max_bio_crops: int = 192,
     purge_source: bool = False,
+    use_gpu: bool = False,
 ) -> Dict:
     t0 = time.time()
     src_path = Path(src_path)
@@ -85,6 +86,7 @@ def ingest_one_slide(
             tile_size=128,
             mask_coverslip_ink=True,
             window_hook=collector.on_window,
+            use_gpu=use_gpu,
         )
 
         # Optional 'Snap, Wipe, Scan' pre-wipe Sharpie dot registration
@@ -175,6 +177,7 @@ def main():
     ap.add_argument("--dz-um", type=float, default=1.0, help="Fallback axial Z spacing (µm) if omitted by container")
     ap.add_argument("--prewipe-macro", default=None, help="Optional pre-wipe macro photo with Sharpie ink dots")
     ap.add_argument("--quiet-sec", type=float, default=0.2, help="SMB/USB write-quiescence window in seconds (15s recommended on NAS)")
+    ap.add_argument("--gpu", action="store_true", help="Accelerate focus & bounded-error PSF verification on CUDA/ROCm GPU")
     ap.add_argument("--purge-source", action="store_true", help="Delete raw scanner file/bundle after verified CZS + Cell-Pack write")
     args = ap.parse_args()
 
@@ -187,6 +190,7 @@ def main():
         prewipe_macro_path=Path(args.prewipe_macro) if args.prewipe_macro else None,
         quiet_seconds=args.quiet_sec,
         purge_source=args.purge_source,
+        use_gpu=args.gpu,
     )
     print(json.dumps(res, indent=2))
 

@@ -13,6 +13,11 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
+from .fast_ops import (
+    fast_rgb_to_od_lut,
+    fast_window_norm_and_focus,
+    gpu_batch_verify_tier1_candidates,
+)
 from .metrics import estimate_background_i0, od_to_rgb, rgb_to_od
 
 HEADER_FMT = "<4sHHIIHHHHBBBBHHQQ"
@@ -323,7 +328,7 @@ def _detect_nucleated_objects(
     for the .czs Footer ML Object Index (works across both monochrome Pap and RGB Wright-Giemsa).
     """
     H, W, _ = sharp_rgb.shape
-    od_rgb = rgb_to_od(sharp_rgb, i0_rgb)  # (H, W, 3)
+    od_rgb = fast_rgb_to_od_lut(sharp_rgb, i0_rgb)  # (H, W, 3)
 
     # Check if image is monochrome (e.g. ISBI 2015) or RGB stain (Pap / Wright-Giemsa)
     chroma_spread = float(np.percentile(np.abs(sharp_rgb[..., 0].astype(np.float32) - sharp_rgb[..., 1].astype(np.float32)), 95))
@@ -929,6 +934,7 @@ def encode_czs_streaming(
     mask_coverslip_ink: bool = True,
     window_hook=None,
     num_workers: Optional[int] = None,
+    use_gpu: bool = False,
 ) -> Dict:
     """
     Out-of-Core Constant-Memory .czs Encoder (`< 120 MB` RAM even on 500+ GB BigTIFF WSIs):
@@ -1067,21 +1073,17 @@ def encode_czs_streaming(
                                     abs_tile_dir[tid] = (0, curr_abs_offset, 0)
                             continue
 
-                # Normalize Z flicker & compute max-OD map in-window
-                norm_win = np.empty_like(win_stack)
-                od_win_max = np.zeros((bh, bw), dtype=np.float32)
-                for z in range(Z):
-                    lz = luts_per_z[z]
-                    nz = np.stack([lz[win_stack[z, ..., c], c] for c in range(3)], axis=-1)
-                    norm_win[z] = nz
-                    od_z = (od_lut_mean[nz[..., 0]] + od_lut_mean[nz[..., 1]] + od_lut_mean[nz[..., 2]]) * (1.0 / 3.0)
-                    np.maximum(od_win_max, od_z, out=od_win_max)
-                od_win_max = ndimage.uniform_filter(od_win_max, size=3)
+                # Multi-threaded ATen OpenMP AVX2 (or ROCm/CUDA GPU when use_gpu=True) focus + OD envelope!
+                import torch as _torch
 
-                sharp_win, z_pixel_win, energy_win = _compute_focus_map_and_sharp_composite(norm_win, grid_step=16)
+                accel_dev = "cuda" if (use_gpu and _torch.cuda.is_available()) else "cpu"
+                sharp_win, z_pixel_win, energy_win, od_win_max_half = fast_window_norm_and_focus(
+                    win_stack, i0_f, i0_per_z_f, grid_step=16, device=accel_dev
+                )
 
-                # Handle Tier-0 glass tiles inline (0 Futures!) and dispatch ONLY cellular tiles in coarse chunks
+                # Handle Tier-0 glass tiles inline (0 Futures!) and dispatch ONLY cellular tiles
                 non_glass_jobs = []
+                half_ts = max(1, tile_size // 2)
                 for lty in range(w_nty):
                     ly0 = lty * tile_size
                     ly1 = min(bh, ly0 + tile_size)
@@ -1092,7 +1094,12 @@ def encode_czs_streaming(
                         g_tx = g_tx0 + ltx
                         tid = g_ty * ntx + g_tx
                         sub_stack = win_stack[:, ly0:ly1, lx0:lx1, :]
-                        sub_od_p99 = float(np.percentile(od_win_max[ly0:ly1, lx0:lx1], 99.0))
+                        sub_od_p99 = float(
+                            np.percentile(
+                                od_win_max_half[lty * half_ts : max(lty * half_ts + 1, ly1 // 2), ltx * half_ts : max(ltx * half_ts + 1, lx1 // 2)],
+                                99.0,
+                            )
+                        )
                         if sub_od_p99 < glass_od_thresh:
                             ov_tile = ov_win[ly0:ly1, lx0:lx1, :]
                             ov_per_z = np.clip(
@@ -1115,9 +1122,72 @@ def encode_czs_streaming(
                             webp_q, crf_3d, grid_div,
                         ))
 
-                # Ordered tile emission: collect encoded blobs by (lty, ltx) then flush sequentially
+                # Optional GPU batched Tier-1 PSF verification (evaluates all 64 tiles simultaneously in VRAM!)
                 encoded_by_pos = {}
-                if non_glass_jobs:
+                if non_glass_jobs and accel_dev == "cuda" and Z >= 2:
+                    gpu_full_idxs = [
+                        ji for ji, jb in enumerate(non_glass_jobs) if jb[3].shape[1] == tile_size and jb[3].shape[2] == tile_size
+                    ]
+                    edge_jobs = [jb for ji, jb in enumerate(non_glass_jobs) if ji not in set(gpu_full_idxs)]
+
+                    if gpu_full_idxs:
+                        # Filter out obvious 3D bricks via fast 2-plane check BEFORE WebP encode or PCIe transfer!
+                        t1_cand_idxs = []
+                        t2_jobs = []
+                        for ji in gpu_full_idxs:
+                            jb = non_glass_jobs[ji]
+                            th_j, tw_j = jb[3].shape[1], jb[3].shape[2]
+                            gh_j, gw_j = max(2, int(math.ceil(th_j / grid_div))), max(2, int(math.ceil(tw_j / grid_div)))
+                            zg_j = np.asarray(Image.fromarray(jb[7]).resize((gw_j, gh_j), Image.Resampling.BILINEAR), dtype=np.uint8)
+                            if Z >= 3 and _fast_tier2_short_circuit(jb[3], jb[6], zg_j, i0_per_z_f, dz_um, psf_k, tier1_block32_rmse_max):
+                                t2_jobs.append(jb)
+                            else:
+                                t1_cand_idxs.append((ji, zg_j, gh_j, gw_j))
+
+                        def _prep_webp_item(item):
+                            ji, zg_j, gh_j, gw_j = item
+                            jb = non_glass_jobs[ji]
+                            zc_j = zlib.compress(zg_j.tobytes(), level=6)
+                            sb_j = io.BytesIO()
+                            Image.fromarray(jb[6]).save(sb_j, format="WEBP", quality=webp_q, method=3)
+                            sw_j = sb_j.getvalue()
+                            sh_j = np.asarray(Image.open(io.BytesIO(sw_j)), dtype=np.uint8)
+                            return (ji, zg_j, zc_j, sw_j, sh_j, gh_j, gw_j)
+
+                        if t1_cand_idxs:
+                            prepped = list(pool.map(_prep_webp_item, t1_cand_idxs))
+                            is_t1 = gpu_batch_verify_tier1_candidates(
+                                [non_glass_jobs[p[0]][3] for p in prepped],
+                                [p[4] for p in prepped],
+                                [p[1] for p in prepped],
+                                i0_per_z_f=i0_per_z_f,
+                                dz_um=dz_um,
+                                psf_k=psf_k,
+                                rmse_max=tier1_block32_rmse_max,
+                                device="cuda",
+                            )
+                            for ok_t1, (ji, _zg, zc_j, sw_j, _sh, gh_j, gw_j) in zip(is_t1, prepped):
+                                jb = non_glass_jobs[ji]
+                                if ok_t1:
+                                    encoded_by_pos[(jb[0], jb[1])] = (
+                                        jb[2], 1, struct.pack("<HBB", len(zc_j), gh_j, gw_j) + zc_j + sw_j
+                                    )
+                                else:
+                                    t2_jobs.append(jb)
+
+                        if t2_jobs:
+                            def _enc_t2_only(jb):
+                                th_j, tw_j = jb[3].shape[1], jb[3].shape[2]
+                                hb = _encode_hevc_444_ram(jb[3], crf=crf_3d)
+                                return (jb[0], jb[1], jb[2], 2, struct.pack("<HH", th_j, tw_j) + hb)
+
+                            for lty, ltx, tid, tier, blob in pool.map(_enc_t2_only, t2_jobs):
+                                encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
+
+                    if edge_jobs:
+                        for lty, ltx, tid, tier, blob in pool.map(_route_and_encode_tile_job, edge_jobs):
+                            encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
+                elif non_glass_jobs:
                     for lty, ltx, tid, tier, blob in pool.map(_route_and_encode_tile_job, non_glass_jobs):
                         encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
 
