@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cyto Z-Stack Optical Bench — Sparse-Z & Volumetric Pathology</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #181f2e;
+      --border: #263045;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      width: 100%; height: 100vh;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); overflow: hidden;
+      user-select: none;
+    }
+    .app { display: grid; grid-template-rows: 52px 1fr 74px; height: 100vh; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; letter-spacing: 0.01em; }
+    .badge {
+      font-family: var(--mono); font-size: 11px; padding: 2px 7px;
+      border-radius: 4px; background: var(--accent-dim); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    .controls-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    select, button {
+      background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 10px; font-size: 12.5px; font-family: var(--sans);
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    }
+    select:hover, button:hover { border-color: var(--accent); }
+    button.active {
+      background: var(--accent-dim); border-color: var(--accent); color: var(--accent); font-weight: 600;
+    }
+    button.blind-btn.active {
+      background: rgba(251, 191, 36, 0.16); border-color: var(--amber); color: var(--amber);
+    }
+
+    .main { display: grid; grid-template-columns: 1fr 340px; overflow: hidden; }
+    .stage-wrap {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+      padding: 12px; background: #07090e; overflow: hidden; position: relative;
+    }
+    .viewport-card {
+      display: flex; flex-direction: column; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden; position: relative;
+    }
+    .vp-header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 7px 12px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+      font-size: 12px; font-weight: 600;
+    }
+    .vp-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 400; }
+    .canvas-host {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      position: relative; overflow: hidden; background: #05070b; cursor: crosshair;
+    }
+    canvas.stage-cv { image-rendering: auto; max-width: 100%; max-height: 100%; }
+
+    .sidebar {
+      background: var(--panel); border-left: 1px solid var(--border);
+      padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+    }
+    .card {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 11px 12px;
+    }
+    .card-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat-box {
+      background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.05);
+      border-radius: 6px; padding: 7px 9px;
+    }
+    .stat-label { font-size: 10.5px; color: var(--muted); }
+    .stat-val { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
+    .good { color: var(--green); }
+    .warn { color: var(--amber); }
+    .bad { color: var(--rose); }
+    .accent { color: var(--accent); }
+
+    .focus-bar {
+      background: var(--panel); border-top: 1px solid var(--border);
+      padding: 8px 18px; display: flex; align-items: center; gap: 18px;
+    }
+    .knob-label {
+      font-family: var(--mono); font-size: 12px; min-width: 195px;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .slider-col { flex: 1; display: flex; flex-direction: column; gap: 5px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 0; }
+    .plane-ticks {
+      display: flex; justify-content: space-between; padding: 0 4px;
+      font-family: var(--mono); font-size: 10px; color: var(--muted);
+    }
+    .tick.obs { color: var(--green); font-weight: 700; }
+    .tick.held { color: var(--muted); opacity: 0.75; }
+    .tick.cur { text-decoration: underline; color: var(--accent); }
+
+    .blind-box {
+      display: none; flex-direction: column; gap: 8px;
+      border-color: var(--amber); background: rgba(251, 191, 36, 0.07);
+    }
+    .blind-box.visible { display: flex; }
+    .blind-btns { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .hint { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+
+    /* 3D Triage & Fast Bootstrap Hotkey Modal / View */
+    .triage-overlay {
+      display: none; position: fixed; top: 52px; left: 0; right: 0; bottom: 0;
+      background: var(--bg); z-index: 50; grid-template-columns: 1fr 370px; overflow: hidden;
+    }
+    .triage-overlay.visible { display: grid; }
+    .triage-grid-wrap {
+      padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+      background: #07090e;
+    }
+    .triage-banner {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 14px;
+    }
+    .triage-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 10px;
+    }
+    .cell-card {
+      background: var(--panel); border: 2px solid var(--border); border-radius: 8px;
+      padding: 6px; display: flex; flex-direction: column; gap: 5px; cursor: pointer;
+      position: relative; transition: transform 0.08s, border-color 0.12s;
+    }
+    .cell-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25); }
+    .cell-card.quarantined { opacity: 0.72; border-style: dashed; }
+    .cell-thumb-wrap {
+      width: 100%; aspect-ratio: 1 / 1; background: #05070b; border-radius: 5px; overflow: hidden; position: relative;
+    }
+    .cell-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; image-rendering: auto; }
+    .cell-pill {
+      position: absolute; top: 4px; left: 4px; font-family: var(--mono); font-size: 9.5px;
+      padding: 1px 5px; border-radius: 4px; background: rgba(11, 14, 20, 0.84); color: var(--text);
+    }
+    .lbl-badge {
+      position: absolute; bottom: 4px; right: 4px; font-family: var(--mono); font-size: 10px;
+      font-weight: 700; padding: 2px 6px; border-radius: 4px;
+    }
+    .lbl-1 { background: rgba(52, 211, 153, 0.22); color: #34d399; border: 1px solid #34d399; }
+    .lbl-2 { background: rgba(251, 191, 36, 0.22); color: #fbbf24; border: 1px solid #fbbf24; }
+    .lbl-3 { background: rgba(251, 113, 133, 0.25); color: #fb7185; border: 1px solid #fb7185; }
+    .lbl-4 { background: rgba(192, 132, 252, 0.24); color: #c084fc; border: 1px solid #c084fc; }
+    .kbd {
+      font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+      background: rgba(255,255,255,0.08); border: 1px solid var(--border); color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span>🔬 Cyto Z-Stack Optical Bench</span>
+        <span class="badge">Beer-Lambert OD · Radial-OTF · 3DGS</span>
+      </div>
+
+      <div class="controls-row">
+        <label style="font-size:12px;color:var(--muted);">Specimen:</label>
+        <select id="sel-specimen"></select>
+
+        <label style="font-size:12px;color:var(--muted);margin-left:6px;">Right Stage:</label>
+        <select id="sel-mode">
+          <option value="sparse_otf">Sparse-Z + Radial-OTF Physics (3–4 scans only!)</option>
+          <option value="od3dgs_live">Live Continuous OD-3DGS Splats (Sub-µm Focus!)</option>
+          <option value="hevc444">Full-Stack HEVC 4:4:4 Volumetric GOP</option>
+          <option value="edof">Vendor 2D EDOF Flattened (1 layer)</option>
+          <option value="sparse_linear">Naive Sparse Linear Z-Interp</option>
+        </select>
+
+        <button id="btn-diff" title="Amplify 5x pixel difference vs Ground Truth">5× Diff</button>
+        <button id="btn-splat-centers" title="Show 3D Gaussian chromophore centers colored by Z height">3D Centers</button>
+        <button id="btn-zoom" title="Cycle 1x / 2x / 3.5x zoom">Zoom: 1.0×</button>
+        <button id="btn-blind" class="blind-btn" title="Randomize Left/Right for blind pathologist grading!">🧪 Blind Pathologist A/B</button>
+        <button id="btn-triage" title="Whole-Slide 3D CellaVision Triage & Fast Keyboard Bootstrap">⚡ 3D Triage &amp; Bootstrap</button>
+        <a href="https://github.com/Clifford-Swartz/cyto-zstack" target="_blank" rel="noopener" style="text-decoration:none;">
+          <button title="View Open-Source Repo & Technical Whitepaper on GitHub">📄 GitHub &amp; Paper</button>
+        </a>
+      </div>
+    </header>
+
+    <!-- Whole-Slide 3D CellaVision Triage & Fast Resident Bootstrap Grid -->
+    <div class="triage-overlay" id="triage-overlay">
+      <div class="triage-grid-wrap" id="triage-grid-wrap">
+        <div class="triage-banner">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-weight:700;font-size:13.5px;">⚡ CYTOPACK_V2 3D Triage &amp; Bootstrap</span>
+            <select id="sel-triage-pack"></select>
+            <span class="badge" id="tr-vendor">—</span>
+            <span class="badge" id="tr-adequacy">—</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11.5px;">
+            <span>Scale (<span class="kbd">X</span>): <b id="tr-scale-lbl" class="accent">40× Fovea</b></span>
+            <span>· Plane (Wheel/<span class="kbd">W</span><span class="kbd">S</span>): <b id="tr-z-lbl" class="good">z* (0.0 µm)</b></span>
+            <span>· Speed: <b id="tr-rate">0</b> cells/hr</span>
+          </div>
+        </div>
+        <div class="triage-grid" id="triage-grid"></div>
+      </div>
+
+      <aside class="sidebar">
+        <div class="card">
+          <div class="card-title">
+            <span>Focused Candidate Inspector</span>
+            <span id="tr-idx-tag" class="badge">#1 / 24</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+            <div>
+              <div class="stat-label" style="margin-bottom:3px;">40× Fovea (±2.0 µm Z)</div>
+              <div class="cell-thumb-wrap"><img id="tr-insp-40x" alt="40x fovea" /></div>
+            </div>
+            <div>
+              <div class="stat-label" style="margin-bottom:3px;">10× Context (96×96 µm)</div>
+              <div class="cell-thumb-wrap"><img id="tr-insp-10x" alt="10x context" /></div>
+            </div>
+          </div>
+          <div id="tr-meta-line" class="hint" style="font-family:var(--mono);font-size:11px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>1-Keystroke Bootstrap Hotkeys</span>
+            <span id="tr-saved-status" class="good" style="font-family:var(--mono);font-size:10.5px;">Synced</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <button onclick="assignTriageLabel(1)"><span class="kbd">1</span> Benign</button>
+            <button onclick="assignTriageLabel(2)"><span class="kbd">2</span> Atypical</button>
+            <button onclick="assignTriageLabel(3)"><span class="kbd">3</span> Malignant</button>
+            <button onclick="assignTriageLabel(4)"><span class="kbd">4</span> Artifact</button>
+          </div>
+          <div class="hint" style="margin-top:8px;">
+            <span class="kbd">Space</span> / <span class="kbd">→</span> Next cell ·
+            <span class="kbd">←</span> Prev ·
+            <span class="kbd">X</span> Toggle 40×/10× grid ·
+            <b>Scroll Wheel</b> scrubs physical <b>[z*-2µm, z*, z*+2µm]</b> planes!
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Session Tally</span>
+            <button onclick="exportTriageLabelsJson()" style="padding:2px 7px;font-size:11px;">⬇ Export JSON</button>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-box"><div class="stat-label">Labeled</div><div class="stat-val accent" id="tr-cnt-done">0 / 0</div></div>
+            <div class="stat-box"><div class="stat-label">Quarantined</div><div class="stat-val warn" id="tr-cnt-art">0</div></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <div class="main">
+      <div class="stage-wrap" id="stage-area">
+        <div class="viewport-card">
+          <div class="vp-header">
+            <span id="left-title">LEFT · Ground-Truth Full Z-Stack</span>
+            <span class="vp-sub" id="left-sub">All physical focal planes</span>
+          </div>
+          <div class="canvas-host" id="host-left">
+            <canvas id="cv-left" class="stage-cv"></canvas>
+          </div>
+        </div>
+
+        <div class="viewport-card">
+          <div class="vp-header">
+            <span id="right-title">RIGHT · Sparse-Z + Radial-OTF</span>
+            <span class="vp-sub" id="right-sub">Loading...</span>
+          </div>
+          <div class="canvas-host" id="host-right">
+            <canvas id="cv-right" class="stage-cv"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <aside class="sidebar">
+        <div class="card blind-box" id="blind-card">
+          <div class="card-title" style="color:var(--amber);">
+            <span>🧪 Blind Pathologist A/B Trial</span>
+            <span id="blind-score">0 / 0</span>
+          </div>
+          <div class="hint">
+            One panel is the <b>full physical Z-stack</b>; the other is reconstructed from <b>only 3–4 sparse planes</b>. Roll the mouse wheel through overlapping nuclei & pick the real scan:
+          </div>
+          <div class="blind-btns">
+            <button id="guess-left">Left is Real</button>
+            <button id="guess-tie">Can't Tell</button>
+            <button id="guess-right">Right is Real</button>
+          </div>
+          <div id="blind-feedback" class="hint" style="font-family:var(--mono);color:var(--text);"></div>
+        </div>
+
+        <div class="card" id="telemetry-card">
+          <div class="card-title">
+            <span>Rate · Scan Speed · Nuclear Fidelity</span>
+            <span id="plane-tag" class="badge">Held-Out Plane</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">Payload vs Per-Slice JPEG</div>
+              <div class="stat-val good" id="st-size">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Physical Z-Scans Needed</div>
+              <div class="stat-val accent" id="st-scans">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Nucleus-Masked PSNR</div>
+              <div class="stat-val" id="st-psnr">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Z-Focus Peak MAE</div>
+              <div class="stat-val" id="st-zerr">—</div>
+            </div>
+          </div>
+          <div class="hint" style="margin-top:8px;" id="st-detail"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Axial Focus Profile S(z) at Probe</span>
+            <span style="font-family:var(--mono);font-size:10px;" id="probe-coords">Click cell</span>
+          </div>
+          <canvas id="cv-profile" width="300" height="135" style="width:100%;background:#0a0d14;border-radius:5px;border:1px solid var(--border);"></canvas>
+          <div class="hint" style="margin-top:6px;">
+            <span style="color:#e6edf7;">━━</span> Ground-Truth Sharpness &nbsp;|&nbsp;
+            <span style="color:#38bdf8;">━━</span> Right Stage &nbsp;|&nbsp;
+            <span style="color:#34d399;">●</span> Captured Anchors
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Controls</span></div>
+          <div class="hint">
+            • <b>Mouse Wheel</b>: Roll fine-focus knob (`Z` in µm)<br/>
+            • <b>Click Slide</b>: Probe local nuclear sharpness curve $S(z)$ & center zoom<br/>
+            • <b>Green ● ticks</b> below slider = physically scanned anchor planes; <b>○ ticks</b> = synthesized unseen planes!
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="focus-bar">
+      <div class="knob-label">
+        <span style="color:var(--muted);font-size:10.5px;">FINE FOCUS MICROMETER</span>
+        <strong id="z-readout" style="font-size:15px;color:var(--accent);">z = 5.00 µm (Plane 5 / 10)</strong>
+      </div>
+      <div class="slider-col">
+        <input type="range" id="z-slider" min="0" max="10" step="1" value="5" />
+        <div class="plane-ticks" id="plane-ticks"></div>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const state = {
+      manifest: [],
+      spec: null,
+      mode: 'sparse_otf',
+      zFloat: 5.0,
+      showDiff: false,
+      showCenters: false,
+      zoomIdx: 0,
+      zoomLevels: [1.0, 2.0, 3.5],
+      panNorm: { x: 0.5, y: 0.5 },
+      probePx: null,
+      cache: {},       // slug -> { gt:[], hevc444:[], sparse_otf:[], sparse_linear:[], od3dgs:[], edof: Image, splats: obj }
+      blind: false,
+      blindSwapped: false,
+      blindCorrect: 0,
+      blindTotal: 0,
+      blindRevealed: false,
+    };
+
+    const cvLeft = document.getElementById('cv-left');
+    const cvRight = document.getElementById('cv-right');
+    const ctxL = cvLeft.getContext('2d', { willReadFrequently: true });
+    const ctxR = cvRight.getContext('2d', { willReadFrequently: true });
+    const offL = document.createElement('canvas');
+    const offR = document.createElement('canvas');
+    const offSplat = document.createElement('canvas');
+
+    function loadImg(src) {
+      return new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = reject;
+        im.src = src;
+      });
+    }
+
+    async function ensureSpecimenLoaded(spec) {
+      if (state.cache[spec.slug]) return state.cache[spec.slug];
+      const entry = { gt: [], hevc444: [], sparse_otf: [], sparse_linear: [], od3dgs: [], edof: null, splats: null };
+      const modes = ['gt', 'hevc444', 'sparse_otf', 'sparse_linear', 'od3dgs'];
+      const promises = [];
+      for (const m of modes) {
+        entry[m] = new Array(spec.Z);
+        for (let z = 0; z < spec.Z; z++) {
+          const zStr = String(z).padStart(2, '0');
+          promises.push(loadImg(`data/${spec.slug}/${m}/z_${zStr}.jpg`).then(im => { entry[m][z] = im; }));
+        }
+      }
+      promises.push(loadImg(`data/${spec.slug}/edof.jpg`).then(im => { entry.edof = im; }));
+      promises.push(fetch(`data/${spec.slug}/splats.json`).then(r => r.json()).then(js => { entry.splats = js; }));
+      await Promise.all(promises);
+      state.cache[spec.slug] = entry;
+      return entry;
+    }
+
+    // Real-time Beer-Lambert Additive 3D Gaussian Splatting renderer in JS at ANY continuous zFloat!
+    function renderLiveSplatsToCanvas(splats, zVal, targetCanvas, drawCenters) {
+      const { H, W, kappa, sigma0, i0, M, x, y, z, s, r, g, b } = splats;
+      targetCanvas.width = W;
+      targetCanvas.height = H;
+      const ctx = targetCanvas.getContext('2d');
+      const odBuf = new Float32Array(H * W * 3);
+
+      const s0_2 = sigma0 * sigma0;
+      for (let m = 0; m < M; m++) {
+        const dz = zVal - z[m];
+        const sm = s[m];
+        const sm2 = sm * sm;
+        const effVar = sm2 + s0_2 + (kappa * dz) * (kappa * dz);
+        const scale = sm2 / effVar;
+        const ar = r[m] * scale;
+        const ag = g[m] * scale;
+        const ab = b[m] * scale;
+        if (Math.max(Math.abs(ar), Math.abs(ag), Math.abs(ab)) < 0.005) continue;
+
+        const effSig = Math.sqrt(effVar);
+        const rad = Math.min(Math.ceil(3.2 * effSig), 60);
+        const cx = x[m], cy = y[m];
+        const x0 = Math.max(0, Math.floor(cx - rad));
+        const x1 = Math.min(W - 1, Math.ceil(cx + rad));
+        const y0 = Math.max(0, Math.floor(cy - rad));
+        const y1 = Math.min(H - 1, Math.ceil(cy + rad));
+        const inv2v = -0.5 / effVar;
+
+        for (let py = y0; py <= y1; py++) {
+          const dy = py - cy;
+          const wy = Math.exp(dy * dy * inv2v);
+          let rowOff = (py * W + x0) * 3;
+          for (let px = x0; px <= x1; px++) {
+            const dx = px - cx;
+            const w = wy * Math.exp(dx * dx * inv2v);
+            odBuf[rowOff]     += w * ar;
+            odBuf[rowOff + 1] += w * ag;
+            odBuf[rowOff + 2] += w * ab;
+            rowOff += 3;
+          }
+        }
+      }
+
+      const imgData = ctx.createImageData(W, H);
+      const out = imgData.data;
+      const i0r = i0[0], i0g = i0[1], i0b = i0[2];
+      for (let i = 0, j = 0; i < odBuf.length; i += 3, j += 4) {
+        out[j]     = Math.min(255, Math.max(0, Math.round(i0r * Math.exp(-odBuf[i]))));
+        out[j + 1] = Math.min(255, Math.max(0, Math.round(i0g * Math.exp(-odBuf[i + 1]))));
+        out[j + 2] = Math.min(255, Math.max(0, Math.round(i0b * Math.exp(-odBuf[i + 2]))));
+        out[j + 3] = 255;
+      }
+      ctx.putImageData(imgData, 0, 0);
+
+      if (drawCenters) {
+        for (let m = 0; m < M; m++) {
+          if (Math.abs(z[m] - zVal) > 1.8) continue;
+          const t = Math.max(0, Math.min(1, z[m] / Math.max(1, splats.Z - 1)));
+          const cr = Math.round(56 + t * 195);
+          const cg = Math.round(210 - t * 90);
+          const cb = Math.round(248 - t * 200);
+          ctx.fillStyle = `rgba(${cr},${cg},${cb},0.85)`;
+          ctx.beginPath();
+          ctx.arc(x[m], y[m], Math.max(1.3, s[m] * 0.45), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    function updateTicks() {
+      const spec = state.spec;
+      if (!spec) return;
+      const slider = document.getElementById('z-slider');
+      slider.max = spec.Z - 1;
+      slider.step = (state.mode === 'od3dgs_live' && !state.blind) ? '0.1' : '1';
+
+      const zInt = Math.round(state.zFloat);
+      const ticksEl = document.getElementById('plane-ticks');
+      ticksEl.innerHTML = '';
+      for (let z = 0; z < spec.Z; z++) {
+        const isObs = spec.obs_indices.includes(z);
+        const span = document.createElement('span');
+        span.className = 'tick ' + (isObs ? 'obs' : 'held') + (z === zInt ? ' cur' : '');
+        span.textContent = (isObs ? '●' : '○') + z;
+        span.title = isObs ? `Plane ${z} (${(z*spec.dz_um).toFixed(1)} µm): Physically Scanned Anchor` : `Plane ${z} (${(z*spec.dz_um).toFixed(1)} µm): Unseen Held-Out Plane`;
+        ticksEl.appendChild(span);
+      }
+
+      const um = (state.zFloat * spec.dz_um).toFixed(2);
+      document.getElementById('z-readout').textContent = `z = ${um} µm (Plane ${state.zFloat.toFixed(state.mode === 'od3dgs_live' ? 1 : 0)} / ${spec.Z - 1})`;
+
+      const isObsCur = spec.obs_indices.includes(zInt);
+      const ptag = document.getElementById('plane-tag');
+      if (state.mode.startsWith('sparse') || state.mode.startsWith('od3dgs')) {
+        ptag.textContent = isObsCur ? 'Scanned Anchor ●' : 'Synthesized Unseen Plane ○';
+        ptag.style.color = isObsCur ? 'var(--green)' : 'var(--amber)';
+      } else {
+        ptag.textContent = state.mode === 'edof' ? 'Flattened 2D' : 'All Planes Coded';
+        ptag.style.color = 'var(--accent)';
+      }
+    }
+
+    function updateTelemetry() {
+      const spec = state.spec;
+      if (!spec) return;
+      const card = document.getElementById('telemetry-card');
+      card.style.opacity = (state.blind && !state.blindRevealed) ? '0.12' : '1.0';
+
+      const bJpg = spec.bytes.jpeg_q85;
+      let bCur = bJpg, scansStr = `${spec.Z} / ${spec.Z} (1.0×)`, met = null, desc = '';
+      const K = spec.obs_indices.length;
+      const scanSpeedup = (spec.Z / K).toFixed(1);
+
+      if (state.mode === 'sparse_otf') {
+        bCur = spec.bytes.sparse_hevc_plus_otf;
+        scansStr = `${K} / ${spec.Z} (${scanSpeedup}× faster!)`;
+        met = spec.metrics.sparse_otf_heldout;
+        desc = `Captures only ${K} anchor planes (${spec.obs_indices.join(', ')}), compresses 4:4:4 HEVC, and reconstructs ${spec.Z - K} unseen planes via 8 KB Radial-OTF physics.`;
+      } else if (state.mode === 'od3dgs_live') {
+        bCur = spec.bytes.od_3dgs;
+        scansStr = `${K} / ${spec.Z} (${scanSpeedup}× faster!)`;
+        met = spec.metrics.od_3dgs_heldout;
+        desc = `Explicit 3D Beer-Lambert chromophore Gaussians (.odgs) rendered live in JS with continuous 0.1-slice sub-micron optical refocusing!`;
+      } else if (state.mode === 'hevc444') {
+        bCur = spec.bytes.hevc_444;
+        scansStr = `${spec.Z} / ${spec.Z} (1.0×)`;
+        met = spec.metrics.hevc_444;
+        desc = `All ${spec.Z} planes compressed along Z as a 4:4:4 B-frame GOP (zero chroma subsampling on Pap/Wright nuclear edges).`;
+      } else if (state.mode === 'edof') {
+        bCur = spec.bytes.edof_2d;
+        scansStr = `${spec.Z} → 1 flat 2D`;
+        met = spec.metrics.edof_2d;
+        desc = `Fuses sharpest pixels into 1 flat layer and discards the stack. Tiny file, but destroys 3D roll-focus cues (${met.z_peak_mae_um} µm Z-error!).`;
+      } else if (state.mode === 'sparse_linear') {
+        bCur = spec.bytes.sparse_hevc_plus_otf;
+        scansStr = `${K} / ${spec.Z} (${scanSpeedup}× faster)`;
+        met = spec.metrics.sparse_linear_heldout;
+        desc = `Naive piecewise-linear interpolation between the ${K} sparse planes — note ghosted double-wall halos on held-out planes.`;
+      }
+
+      const ratio = (bJpg / Math.max(1, bCur)).toFixed(1);
+      document.getElementById('st-size').textContent = `${(bCur / 1024).toFixed(1)} KB (${ratio}×)`;
+      document.getElementById('st-scans').textContent = scansStr;
+      document.getElementById('st-psnr').textContent = met ? `${met.psnr_nucleus_db.toFixed(1)} dB` : '—';
+      document.getElementById('st-zerr').textContent = met ? `${met.z_peak_mae_um.toFixed(2)} µm` : '—';
+      document.getElementById('st-zerr').className = 'stat-val ' + (met && met.z_peak_mae_um > 1.2 ? 'bad' : 'good');
+      document.getElementById('st-detail').textContent = desc;
+    }
+
+    function renderViewports() {
+      const spec = state.spec;
+      if (!spec || !state.cache[spec.slug]) return;
+      const data = state.cache[spec.slug];
+      const W = spec.W, H = spec.H;
+      const zInt = Math.max(0, Math.min(spec.Z - 1, Math.round(state.zFloat)));
+
+      offL.width = W; offL.height = H;
+      offR.width = W; offR.height = H;
+      const cL = offL.getContext('2d', { willReadFrequently: true });
+      const cR = offR.getContext('2d', { willReadFrequently: true });
+
+      cL.drawImage(data.gt[zInt], 0, 0);
+
+      const effMode = state.blind ? 'sparse_otf' : state.mode;
+      if (effMode === 'edof') {
+        cR.drawImage(data.edof, 0, 0);
+      } else if (effMode === 'od3dgs_live') {
+        renderLiveSplatsToCanvas(data.splats, state.zFloat, offSplat, state.showCenters);
+        cR.drawImage(offSplat, 0, 0);
+      } else {
+        cR.drawImage(data[effMode][zInt], 0, 0);
+        if (state.showCenters && data.splats) {
+          renderLiveSplatsToCanvas(data.splats, state.zFloat, offSplat, true);
+          cR.drawImage(offSplat, 0, 0);
+        }
+      }
+
+      if (state.showDiff && !state.blind) {
+        const dGt = cL.getImageData(0, 0, W, H).data;
+        const imgR = cR.getImageData(0, 0, W, H);
+        const dR = imgR.data;
+        for (let i = 0; i < dGt.length; i += 4) {
+          const err = (Math.abs(dGt[i] - dR[i]) + Math.abs(dGt[i+1] - dR[i+1]) + Math.abs(dGt[i+2] - dR[i+2])) / 3;
+          const amp = Math.min(255, err * 6.0);
+          dR[i]     = Math.min(255, amp * 1.2);
+          dR[i + 1] = Math.min(255, amp * 0.35);
+          dR[i + 2] = Math.min(255, 30 + amp * 0.7);
+        }
+        cR.putImageData(imgR, 0, 0);
+      }
+
+      // Apply synchronized zoom & pan
+      const zoom = state.zoomLevels[state.zoomIdx];
+      const cropW = W / zoom, cropH = H / zoom;
+      const sx = Math.max(0, Math.min(W - cropW, state.panNorm.x * W - cropW / 2));
+      const sy = Math.max(0, Math.min(H - cropH, state.panNorm.y * H - cropH / 2));
+
+      cvLeft.width = 512; cvLeft.height = 512;
+      cvRight.width = 512; cvRight.height = 512;
+
+      const srcLeft = (state.blind && state.blindSwapped) ? offR : offL;
+      const srcRight = (state.blind && state.blindSwapped) ? offL : offR;
+
+      ctxL.drawImage(srcLeft, sx, sy, cropW, cropH, 0, 0, 512, 512);
+      ctxR.drawImage(srcRight, sx, sy, cropW, cropH, 0, 0, 512, 512);
+
+      // Draw probe reticle if set
+      if (state.probePx) {
+        const rx = ((state.probePx.x - sx) / cropW) * 512;
+        const ry = ((state.probePx.y - sy) / cropH) * 512;
+        if (rx >= 0 && rx <= 512 && ry >= 0 && ry <= 512) {
+          for (const ctx of [ctxL, ctxR]) {
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(rx - 9, ry - 9, 18, 18);
+          }
+        }
+      }
+
+      // Headers
+      if (state.blind && !state.blindRevealed) {
+        document.getElementById('left-title').textContent = 'PANEL A · Blind Specimen';
+        document.getElementById('left-sub').textContent = 'Roll focus wheel to inspect chromatin';
+        document.getElementById('right-title').textContent = 'PANEL B · Blind Specimen';
+        document.getElementById('right-sub').textContent = 'Which side is the full physical scan?';
+      } else {
+        const leftIsGt = !(state.blind && state.blindSwapped);
+        document.getElementById('left-title').textContent = leftIsGt ? 'LEFT · Ground-Truth Full Z-Stack' : 'LEFT · Sparse-Z + Radial-OTF Physics';
+        document.getElementById('left-sub').textContent = leftIsGt ? `${spec.Z} physical planes (${(spec.bytes.jpeg_q85/1024).toFixed(0)} KB JPEG)` : `${spec.obs_indices.length} anchor planes (${(spec.bytes.sparse_hevc_plus_otf/1024).toFixed(1)} KB)`;
+        document.getElementById('right-title').textContent = (!leftIsGt) ? 'RIGHT · Ground-Truth Full Z-Stack' : `RIGHT · ${document.getElementById('sel-mode').selectedOptions[0].text.split('(')[0].trim()}`;
+        document.getElementById('right-sub').textContent = (!leftIsGt) ? `${spec.Z} physical planes` : `${(spec.bytes.jpeg_q85 / Math.max(1, state.mode==='edof'?spec.bytes.edof_2d : state.mode==='hevc444'?spec.bytes.hevc_444 : state.mode==='od3dgs_live'?spec.bytes.od_3dgs : spec.bytes.sparse_hevc_plus_otf)).toFixed(1)}× smaller vs JPEG`;
+      }
+
+      updateTicks();
+      updateTelemetry();
+      drawSharpnessProfile();
+    }
+
+    function localTenengradAt(img, px, py, W, H) {
+      const c = document.createElement('canvas');
+      c.width = 17; c.height = 17;
+      const cx = c.getContext('2d');
+      const x0 = Math.max(0, Math.min(W - 17, Math.round(px - 8)));
+      const y0 = Math.max(0, Math.min(H - 17, Math.round(py - 8)));
+      cx.drawImage(img, x0, y0, 17, 17, 0, 0, 17, 17);
+      const d = cx.getImageData(0, 0, 17, 17).data;
+      const g = new Float32Array(17 * 17);
+      for (let i = 0; i < 289; i++) g[i] = 0.299 * d[i*4] + 0.587 * d[i*4+1] + 0.114 * d[i*4+2];
+      let sum = 0;
+      for (let y = 1; y < 16; y++) {
+        for (let x = 1; x < 16; x++) {
+          const gx = g[y*17 + (x+1)] - g[y*17 + (x-1)];
+          const gy = g[(y+1)*17 + x] - g[(y-1)*17 + x];
+          sum += gx * gx + gy * gy;
+        }
+      }
+      return sum / 225.0;
+    }
+
+    function drawSharpnessProfile() {
+      const spec = state.spec;
+      if (!spec || !state.cache[spec.slug]) return;
+      const data = state.cache[spec.slug];
+      const cv = document.getElementById('cv-profile');
+      const ctx = cv.getContext('2d');
+      const cw = cv.width, ch = cv.height;
+      ctx.clearRect(0, 0, cw, ch);
+
+      const px = state.probePx ? state.probePx.x : spec.W * 0.5;
+      const py = state.probePx ? state.probePx.y : spec.H * 0.5;
+      document.getElementById('probe-coords').textContent = `(${Math.round(px)}, ${Math.round(py)})`;
+
+      const gtCurve = [], rtCurve = [];
+      const modeKey = state.mode === 'od3dgs_live' ? 'od3dgs' : state.mode;
+      for (let z = 0; z < spec.Z; z++) {
+        gtCurve.push(localTenengradAt(data.gt[z], px, py, spec.W, spec.H));
+        const rImg = modeKey === 'edof' ? data.edof : data[modeKey][z];
+        rtCurve.push(localTenengradAt(rImg, px, py, spec.W, spec.H));
+      }
+      const maxV = Math.max(1e-3, ...gtCurve, ...rtCurve);
+
+      const padL = 24, padR = 12, padT = 14, padB = 22;
+      const pw = cw - padL - padR, ph = ch - padT - padB;
+
+      // Current Z vertical cursor
+      const curX = padL + (state.zFloat / Math.max(1, spec.Z - 1)) * pw;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(curX, padT); ctx.lineTo(curX, padT + ph); ctx.stroke();
+      ctx.setLineDash([]);
+
+      const plotLine = (arr, color, width) => {
+        ctx.strokeStyle = color; ctx.lineWidth = width;
+        ctx.beginPath();
+        for (let z = 0; z < spec.Z; z++) {
+          const x = padL + (z / Math.max(1, spec.Z - 1)) * pw;
+          const y = padT + ph - (arr[z] / maxV) * ph;
+          if (z === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      };
+      plotLine(gtCurve, '#e6edf7', 2.0);
+      if (!state.blind || state.blindRevealed) plotLine(rtCurve, '#38bdf8', 1.8);
+
+      // Anchor dots
+      for (const zObs of spec.obs_indices) {
+        const x = padL + (zObs / Math.max(1, spec.Z - 1)) * pw;
+        const y = padT + ph - (gtCurve[zObs] / maxV) * ph;
+        ctx.fillStyle = '#34d399';
+        ctx.beginPath(); ctx.arc(x, y, 3.3, 0, Math.PI * 2); ctx.fill();
+      }
+
+      ctx.fillStyle = '#8b9bb4'; ctx.font = '10px monospace';
+      ctx.fillText('0 µm', padL, ch - 6);
+      ctx.fillText(`${((spec.Z - 1) * spec.dz_um).toFixed(1)} µm`, cw - 52, ch - 6);
+    }
+
+    async function selectSpecimen(idx) {
+      state.spec = state.manifest[idx];
+      state.zFloat = Math.floor(state.spec.Z / 2);
+      state.probePx = { x: Math.round(state.spec.W / 2), y: Math.round(state.spec.H / 2) };
+      document.getElementById('z-slider').value = state.zFloat;
+      await ensureSpecimenLoaded(state.spec);
+      if (state.blind) startNewBlindRound();
+      renderViewports();
+    }
+
+    function startNewBlindRound() {
+      state.blindSwapped = Math.random() < 0.5;
+      state.blindRevealed = false;
+      document.getElementById('blind-feedback').textContent = 'Inspect & lock in your call...';
+      renderViewports();
+    }
+
+    function handleBlindGuess(choice) {
+      if (state.blindRevealed) { startNewBlindRound(); return; }
+      state.blindRevealed = true;
+      state.blindTotal += 1;
+      const realSide = state.blindSwapped ? 'right' : 'left';
+      let msg = '';
+      if (choice === 'tie') {
+        msg = `Indistinguishable! Real 11–20p scan was ${realSide.toUpperCase()}. (Click any button for next round)`;
+      } else if (choice === realSide) {
+        state.blindCorrect += 1;
+        msg = `✓ Spotted! ${realSide.toUpperCase()} was Ground Truth. (Click for next round)`;
+      } else {
+        msg = `✗ Fooled by Physics! ${realSide.toUpperCase()} was actually Ground Truth! (Click for next round)`;
+      }
+      document.getElementById('blind-score').textContent = `${state.blindCorrect} / ${state.blindTotal}`;
+      document.getElementById('blind-feedback').textContent = msg;
+      renderViewports();
+    }
+
+    // Event wiring
+    document.getElementById('sel-specimen').addEventListener('change', e => selectSpecimen(Number(e.target.value)));
+    document.getElementById('sel-mode').addEventListener('change', e => {
+      state.mode = e.target.value;
+      if (state.mode !== 'od3dgs_live') state.zFloat = Math.round(state.zFloat);
+      renderViewports();
+    });
+    document.getElementById('z-slider').addEventListener('input', e => {
+      state.zFloat = parseFloat(e.target.value);
+      renderViewports();
+    });
+    document.getElementById('stage-area').addEventListener('wheel', e => {
+      e.preventDefault();
+      if (!state.spec) return;
+      const step = (state.mode === 'od3dgs_live' && !state.blind) ? 0.25 : 1.0;
+      const dir = e.deltaY > 0 ? 1 : -1;
+      state.zFloat = Math.max(0, Math.min(state.spec.Z - 1, +(state.zFloat + dir * step).toFixed(2)));
+      document.getElementById('z-slider').value = state.zFloat;
+      renderViewports();
+    }, { passive: false });
+
+    for (const cv of [cvLeft, cvRight]) {
+      cv.addEventListener('click', e => {
+        if (!state.spec) return;
+        const rect = cv.getBoundingClientRect();
+        const nx = (e.clientX - rect.left) / rect.width;
+        const ny = (e.clientY - rect.top) / rect.height;
+        const zoom = state.zoomLevels[state.zoomIdx];
+        const W = state.spec.W, H = state.spec.H;
+        const cropW = W / zoom, cropH = H / zoom;
+        const sx = Math.max(0, Math.min(W - cropW, state.panNorm.x * W - cropW / 2));
+        const sy = Math.max(0, Math.min(H - cropH, state.panNorm.y * H - cropH / 2));
+        const px = sx + nx * cropW;
+        const py = sy + ny * cropH;
+        state.probePx = { x: px, y: py };
+        if (zoom > 1.0) state.panNorm = { x: px / W, y: py / H };
+        renderViewports();
+      });
+    }
+
+    document.getElementById('btn-diff').addEventListener('click', e => {
+      state.showDiff = !state.showDiff;
+      e.target.classList.toggle('active', state.showDiff);
+      renderViewports();
+    });
+    document.getElementById('btn-splat-centers').addEventListener('click', e => {
+      state.showCenters = !state.showCenters;
+      e.target.classList.toggle('active', state.showCenters);
+      renderViewports();
+    });
+    document.getElementById('btn-zoom').addEventListener('click', e => {
+      state.zoomIdx = (state.zoomIdx + 1) % state.zoomLevels.length;
+      if (state.zoomIdx > 0 && state.probePx && state.spec) {
+        state.panNorm = { x: state.probePx.x / state.spec.W, y: state.probePx.y / state.spec.H };
+      }
+      e.target.textContent = `Zoom: ${state.zoomLevels[state.zoomIdx].toFixed(1)}×`;
+      e.target.classList.toggle('active', state.zoomIdx > 0);
+      renderViewports();
+    });
+    document.getElementById('btn-blind').addEventListener('click', e => {
+      state.blind = !state.blind;
+      e.target.classList.toggle('active', state.blind);
+      document.getElementById('blind-card').classList.toggle('visible', state.blind);
+      if (state.blind) startNewBlindRound(); else renderViewports();
+    });
+    document.getElementById('guess-left').addEventListener('click', () => handleBlindGuess('left'));
+    document.getElementById('guess-tie').addEventListener('click', () => handleBlindGuess('tie'));
+    document.getElementById('guess-right').addEventListener('click', () => handleBlindGuess('right'));
+
+    (async function init() {
+      const resp = await fetch('data/manifest.json');
+      state.manifest = await resp.json();
+      const sel = document.getElementById('sel-specimen');
+      state.manifest.forEach((m, idx) => {
+        const opt = document.createElement('option');
+        opt.value = idx; opt.textContent = m.title;
+        sel.appendChild(opt);
+      });
+      if (state.manifest.length > 0) await selectSpecimen(0);
+    })();
+
+    // =========================================================================
+    // CYTOPACK_V2 3D Triage & Fast Keyboard Bootstrap Controller
+    // =========================================================================
+    const triage = {
+      open: false,
+      packs: [],
+      curPack: null,
+      selIdx: 0,
+      zIdx: 1,          // 0 = -2.0 µm, 1 = 0.0 µm (z*), 2 = +2.0 µm
+      showContext10x: false,
+      labelsAll: {},    // study_id -> { cell_idx: 1|2|3|4 }
+      tStartMs: null,
+      sessionCount: 0,
+    };
+    const Z_LABELS = ['z* - 2.0 µm', 'z* (0.0 µm)', 'z* + 2.0 µm'];
+    const LBL_NAMES = { 1: 'BENIGN', 2: 'ATYPICAL', 3: 'MALIGNANT', 4: 'ARTIFACT' };
+    const AXIS_NAMES = { 1: 'Axis1·Hyper3D', 2: 'Axis2·PaleEdge', 3: 'Axis3·GiantVac', 4: 'Axis4·RefNorm', 5: 'QuarantinedArt' };
+
+    async function loadTriageBundle() {
+      if (triage.packs.length > 0) return;
+      try {
+        const savedLocal = localStorage.getItem('cyto_triage_labels_v2');
+        if (savedLocal) triage.labelsAll = JSON.parse(savedLocal);
+      } catch {}
+      try {
+        const pResp = await fetch('data/triage_pack_demo.json');
+        if (pResp.ok) {
+          const data = await pResp.json();
+          triage.packs = data.packs || [];
+        }
+        const lResp = await fetch('/api/labels').catch(() => null);
+        if (lResp && lResp.ok) {
+          const diskLabels = await lResp.json();
+          triage.labelsAll = { ...triage.labelsAll, ...diskLabels };
+        }
+      } catch (err) {
+        console.error('Failed loading triage bundle:', err);
+      }
+      const sel = document.getElementById('sel-triage-pack');
+      sel.innerHTML = '';
+      triage.packs.forEach((p, idx) => {
+        const opt = document.createElement('option');
+        opt.value = idx;
+        opt.textContent = p.title;
+        sel.appendChild(opt);
+      });
+      sel.onchange = () => selectTriagePack(parseInt(sel.value, 10));
+      if (triage.packs.length > 0) selectTriagePack(0);
+    }
+
+    function selectTriagePack(idx) {
+      triage.curPack = triage.packs[idx];
+      triage.selIdx = 0;
+      triage.zIdx = 1;
+      renderTriageUI();
+    }
+
+    function renderTriageUI() {
+      const p = triage.curPack;
+      if (!p) return;
+      const studyLabels = triage.labelsAll[p.study_id] || {};
+      document.getElementById('tr-vendor').textContent = p.vendor;
+      const adeqEl = document.getElementById('tr-adequacy');
+      adeqEl.textContent = p.adequacy.adequacy_status;
+      adeqEl.style.color = p.adequacy.adequacy_status === 'ADEQUATE' ? 'var(--green)' : 'var(--rose)';
+      document.getElementById('tr-scale-lbl').textContent = triage.showContext10x ? '10× Context (96 µm)' : '40× Fovea (24 µm)';
+      document.getElementById('tr-z-lbl').textContent = Z_LABELS[triage.zIdx];
+
+      const grid = document.getElementById('triage-grid');
+      grid.innerHTML = '';
+      let nArt = 0;
+      p.cells.forEach((c, i) => {
+        if (c.artifact_flag) nArt++;
+        const card = document.createElement('div');
+        card.className = 'cell-card' + (i === triage.selIdx ? ' selected' : '') + (c.artifact_flag ? ' quarantined' : '');
+        card.onclick = () => { triage.selIdx = i; renderTriageUI(); };
+
+        const imgSrc = triage.showContext10x ? c.context_10x_b64 : c.fovea_3z_b64[triage.zIdx];
+        const lbl = studyLabels[String(i)];
+        const badgeHtml = lbl ? `<span class="lbl-badge lbl-${lbl}">${LBL_NAMES[lbl]}</span>` : '';
+        const dotTag = c.supervision_dot ? ' 🎯Dot' : '';
+        card.innerHTML = `
+          <div class="cell-thumb-wrap">
+            <img src="${imgSrc}" alt="cell ${i}" />
+            <span class="cell-pill">#${i + 1} · ${AXIS_NAMES[c.axis_id] || 'Cell'}${dotTag}</span>
+            ${badgeHtml}
+          </div>
+          <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--muted);">
+            <span>z=${c.z_peak_um.toFixed(1)}µm</span>
+            <span>OD=${c.peak_od.toFixed(2)}</span>
+          </div>
+        `;
+        grid.appendChild(card);
+      });
+
+      const cur = p.cells[triage.selIdx];
+      if (cur) {
+        document.getElementById('tr-idx-tag').textContent = `#${triage.selIdx + 1} / ${p.cells.length}`;
+        document.getElementById('tr-insp-40x').src = cur.fovea_3z_b64[triage.zIdx];
+        document.getElementById('tr-insp-10x').src = cur.context_10x_b64;
+        document.getElementById('tr-meta-line').textContent =
+          `pos=(${cur.cx}, ${cur.cy}) · z*=${cur.z_peak_um.toFixed(1)}µm · Tier=${cur.tier} · area=${cur.area_px}px` +
+          (cur.artifact_flag ? ' · [QUARANTINED ARTIFACT]' : '') +
+          (cur.supervision_dot ? ' · [PRE-WIPE INK DOT ROI]' : '');
+      }
+      document.getElementById('tr-cnt-done').textContent = `${Object.keys(studyLabels).length} / ${p.cells.length}`;
+      document.getElementById('tr-cnt-art').textContent = String(nArt);
+    }
+
+    async function assignTriageLabel(code) {
+      const p = triage.curPack;
+      if (!p) return;
+      if (!triage.tStartMs) triage.tStartMs = performance.now();
+      triage.sessionCount++;
+      const elapsedHr = Math.max(1e-4, (performance.now() - triage.tStartMs) / 3600000.0);
+      document.getElementById('tr-rate').textContent = String(Math.round(triage.sessionCount / elapsedHr));
+
+      if (!triage.labelsAll[p.study_id]) triage.labelsAll[p.study_id] = {};
+      const cellKey = String(triage.selIdx);
+      triage.labelsAll[p.study_id][cellKey] = code;
+      if (triage.selIdx < p.cells.length - 1) triage.selIdx++;
+      renderTriageUI();
+
+      const stEl = document.getElementById('tr-saved-status');
+      try {
+        localStorage.setItem('cyto_triage_labels_v2', JSON.stringify(triage.labelsAll));
+        stEl.textContent = 'Saved ✓';
+      } catch {}
+      try {
+        const r = await fetch('/api/save_labels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ study_id: p.study_id, labels: { [cellKey]: code } }),
+        });
+        if (r.ok) stEl.textContent = 'Synced ✓';
+      } catch {
+        // Static GitHub Pages mode: localStorage already persisted cleanly
+      }
+    }
+    window.assignTriageLabel = assignTriageLabel;
+
+    function exportTriageLabelsJson() {
+      const blob = new Blob([JSON.stringify(triage.labelsAll, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'cyto_bootstrap_labels.json';
+      a.click();
+    }
+    window.exportTriageLabelsJson = exportTriageLabelsJson;
+
+    document.getElementById('btn-triage').addEventListener('click', async e => {
+      triage.open = !triage.open;
+      e.target.classList.toggle('active', triage.open);
+      document.getElementById('triage-overlay').classList.toggle('visible', triage.open);
+      if (triage.open) await loadTriageBundle();
+    });
+
+    document.getElementById('triage-overlay').addEventListener('wheel', e => {
+      if (!triage.open) return;
+      e.preventDefault();
+      triage.zIdx = Math.max(0, Math.min(2, triage.zIdx + (e.deltaY > 0 ? 1 : -1)));
+      renderTriageUI();
+    }, { passive: false });
+
+    window.addEventListener('keydown', e => {
+      if (!triage.open || !triage.curPack) return;
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault();
+        assignTriageLabel(parseInt(e.key, 10));
+      } else if (e.key === ' ' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        triage.selIdx = (triage.selIdx + 1) % triage.curPack.cells.length;
+        renderTriageUI();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        triage.selIdx = (triage.selIdx - 1 + triage.curPack.cells.length) % triage.curPack.cells.length;
+        renderTriageUI();
+      } else if (e.key.toLowerCase() === 'x') {
+        e.preventDefault();
+        triage.showContext10x = !triage.showContext10x;
+        renderTriageUI();
+      } else if (e.key.toLowerCase() === 'w' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        triage.zIdx = Math.max(0, triage.zIdx - 1);
+        renderTriageUI();
+      } else if (e.key.toLowerCase() === 's' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        triage.zIdx = Math.min(2, triage.zIdx + 1);
+        renderTriageUI();
+      }
+    });
+  </script>
+</body>
+</html>
