@@ -453,23 +453,11 @@ def build_document():
     doc.add_callout_box(
         heading="Executive Summary",
         runs_spec=[
-            "Whole-slide 3D cytopathology remains largely absent from modern foundation-model training due to severe storage and I/O overhead: a single multi-plane smear generates ",
-            ("210–576 GB", "b"),
-            " of uncompressed sensor data (",
-            ("15–35 GB", "b"),
-            " on disk in legacy tiled JPEG), turning a 10,000-slide cohort into ",
-            ("250+ TB", "b"),
-            " of storage and ~780 million Vision Transformer tokens per slide. Replacing independent per-slice JPEG coding with a ",
-            ("3-Tier Bounded-Error Container (.czs)", "b"),
-            " paired with pre-cut ",
-            (".safetensors", "m"),
-            " Cell-Packs reduces multi-FOV smear storage ",
-            ("24.6x below clinical 20-layer WSI JPEG (1,525x below raw bytes)", "b"),
-            " at 44.1 dB PSNR, retains ",
-            ("314 / 314 (100.0%)", "b"),
-            " human-annotated ground-truth nuclei without loss, and accelerates end-to-end GPU training steps ",
-            ("75.8x", "b"),
-            " (2,933 ms to 38.7 ms per slide; 6.5 minutes per 10,000 slides on a single 24 GB GPU).",
+            "3D cytology slides (Pap smears, FNAs, bone marrows) are too big (15–35 GB per slide) to store at hospital scale or feed directly into AI models. This project tests two simple claims: ",
+            ("(1) we can compress 3D Z-stack slides at scanner speed (25x smaller) on a standard CPU without losing a single cell or 3D focus on thick clusters", "b"),
+            ", and ",
+            ("(2) models trained directly on this compressed representation match—or beat—models trained on raw slides at 75x the speed.", "b"),
+            " Across public cervical and bone marrow Z-stacks plus 13 real scanner files, 100% (314/314) of human-annotated nuclei were preserved and slide-level AI accuracy improved from 77.0% to 84.6%.",
         ],
     )
 

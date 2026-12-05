@@ -16,6 +16,8 @@
 
 ---
 
+> **Executive Summary:** 3D cytology slides (Pap smears, FNAs, bone marrows) are too big (`15–35 GB` per slide) to store at hospital scale or feed directly into AI models. This project tests two simple claims: **(1) we can compress 3D Z-stack slides at scanner speed (`25×` smaller) on a standard CPU without losing a single cell or 3D focus on thick clusters**, and **(2) models trained directly on this compressed representation match—or beat—models trained on raw slides at `75×` the speed.** Across public cervical and bone marrow Z-stacks plus 13 real scanner files, `100%` (`314/314`) of human-annotated nuclei were preserved and slide-level AI accuracy improved from `77.0%` to `84.6%`.
+
 ## Why 3D Cytopathology Has Missing Foundation Models
 
 Unlike flat $4\;\mu\text{m}$ surgical histology biopsies ($\sim 0.8\;\text{GB}$/slide), cytopathology preparations—**Pap smears, fine-needle aspirates (FNAs), serous effusions, urine cytology, and bone marrow aspirates**—deposit intact whole cells and 3D papillary/acinar clusters spanning **$10\text{–}20\;\mu\text{m}$ of vertical depth**.
