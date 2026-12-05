@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://clifford-swartz.github.io/cyto-zstack/"><img src="https://img.shields.io/badge/%F0%9F%94%AC_Live_Interactive_Bench-Roll_Focus_%26_3D_Triage-0284c7?style=for-the-badge" alt="Live Interactive Bench" /></a>
-  <a href="Cyto_ZStack_Compression_Whitepaper.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84_Technical_Whitepaper-11--Page_PDF-0f766e?style=for-the-badge" alt="Technical Whitepaper PDF" /></a>
+  <a href="Cyto_ZStack_Compression_Whitepaper.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84_Technical_Whitepaper-12--Page_PDF-0f766e?style=for-the-badge" alt="Technical Whitepaper PDF" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
