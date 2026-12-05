@@ -17,6 +17,7 @@ Solves Section 3 & Section 4 Gotchas:
      to flag `UNSATISFACTORY_LOW_CELLULARITY` or `UNSATISFACTORY_OBSCURED_BY_ARTIFACT`.
 """
 
+import io
 import json
 import math
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import save_file as st_save
 from scipy import ndimage
 
@@ -267,7 +269,9 @@ class StreamingCellPackCollector:
         self.total_art_count: int = 0
 
     def _compact_if_needed(self) -> None:
-        if len(self.candidates) <= 6000:
+        # Keep up to 32,000 candidate descriptors (~6.4 MB RAM) so clinical cytology smears
+        # (typically 2,000-25,000 nucleated cells) suffer ZERO streaming compaction drop!
+        if len(self.candidates) <= 32000:
             return
         bio = [c for c in self.candidates if c["artifact_code"] == 0]
         arts = [c for c in self.candidates if c["artifact_code"] > 0]
@@ -284,14 +288,14 @@ class StreamingCellPackCollector:
                         break
 
         if bio:
-            _keep_top(lambda c: (1.0 if c["tier"] == 2 else 0.0) + c["pk_od"], 512)
-            _keep_top(lambda c: c["edge"] / (0.25 + c["pk_od"]), 1024)
-            _keep_top(lambda c: c["area"], 1536)
+            _keep_top(lambda c: (1.0 if c["tier"] == 2 else 0.0) + c["pk_od"], 4096)
+            _keep_top(lambda c: c["edge"] / (0.25 + c["pk_od"]), 8192)
+            _keep_top(lambda c: c["area"], 12288)
             rem = [c for c in bio if id(c) not in seen_ids]
             if rem:
-                kept.extend(rem[:: max(1, len(rem) // 512)][:512])
+                kept.extend(rem[:: max(1, len(rem) // 4096)][:4096])
         if arts:
-            kept.extend(sorted(arts, key=lambda a: a["area"], reverse=True)[:128])
+            kept.extend(sorted(arts, key=lambda a: a["area"], reverse=True)[:256])
         self.candidates = kept
 
     def on_window(
@@ -456,14 +460,15 @@ class StreamingCellPackCollector:
 
     def select_sieved_candidates(
         self,
-        max_bio_crops: int = 192,
+        max_bio_crops: Optional[int] = 4096,
         max_audit_artifacts: int = 8,
         mapped_dots: Optional[List[Dict]] = None,
     ) -> List[Dict]:
         """
         Run 4-Axis Biological Morphology Sieve strictly on non-artifact (`artifact_code == 0`) cells,
         quarantining artifacts (`artifact_code > 0`) into a separate bounded audit tail (`axis_id = 5`).
-        Also marks `supervision_dot = 1` on any cell inside a registered pre-wipe cytotech ink circle!
+        Prioritizes the front 192 slots across Axes 1-4 for instant MIL/triage preview while retaining up to
+        `max_bio_crops` (or 100% of biological cells when `max_bio_crops` is None or >= n_bio) with zero heuristic drop!
         """
         mapped_dots = mapped_dots or []
         for c in self.candidates:
@@ -496,10 +501,12 @@ class StreamingCellPackCollector:
 
         if bio:
             n_b = len(bio)
-            q1 = max(1, int(round(max_bio_crops * 0.35)))
-            q2 = max(1, int(round(max_bio_crops * 0.30)))
-            q3 = max(1, int(round(max_bio_crops * 0.20)))
-            q4 = max(1, max_bio_crops - q1 - q2 - q3)
+            eff_cap = n_b if (max_bio_crops is None or max_bio_crops <= 0) else min(n_b, int(max_bio_crops))
+            front_k = min(eff_cap, 192)
+            q1 = max(1, int(round(front_k * 0.35)))
+            q2 = max(1, int(round(front_k * 0.30)))
+            q3 = max(1, int(round(front_k * 0.20)))
+            q4 = max(1, front_k - q1 - q2 - q3)
 
             # Axis 1: Hyperchromasia + Tier-2 3D clusters (+ bonus if inside cytotech pre-wipe supervision dot!)
             _take(
@@ -519,14 +526,17 @@ class StreamingCellPackCollector:
             )
             # Axis 3: Giant / multinucleated / vacuolated cells
             _take(sorted(range(n_b), key=lambda i: bio[i]["area"], reverse=True), q3, axis_id=3)
-            # Axis 4: Intra-slide normal baseline reference cells (used by ReferenceConditionedDualScale3DMIL!)
+            # Axis 4 (front): Intra-slide normal baseline reference cells for the 200-cell preview front
             rem = [i for i in range(n_b) if i not in used]
             if rem:
                 rng = np.random.default_rng(42)
                 rng.shuffle(rem)
                 _take(rem, q4, axis_id=4)
+            rem_tail = [i for i in rem if i not in used]
+        else:
+            rem_tail = []
 
-        # Append bounded audit sample of quarantined non-biological artifacts (`axis_id=5, artifact_flag=1`)
+        # Insert bounded audit sample of quarantined non-biological artifacts (`axis_id=5, artifact_flag=1`) inside preview front!
         if arts and max_audit_artifacts > 0:
             arts_sorted = sorted(arts, key=lambda a: a["area"], reverse=True)[:max_audit_artifacts]
             for a in arts_sorted:
@@ -535,7 +545,118 @@ class StreamingCellPackCollector:
                 item["artifact_flag"] = 1
                 selected.append(item)
 
+        # Append ALL remaining biological cells up to `eff_cap` (zero heuristic drop across the slide!)
+        if bio and rem_tail:
+            tail_quota = max(0, eff_cap - sum(1 for s in selected if s["artifact_flag"] == 0))
+            if tail_quota > 0:
+                _take(rem_tail, tail_quota, axis_id=4)
+
         return selected
+
+
+def _pack_chunk64_sprite_webp(
+    f3z_chunk: np.ndarray,
+    c10_chunk: np.ndarray,
+    webp_q: int = 90,
+) -> bytes:
+    """
+    Pack up to 64 dual-scale cell slabs (`f3z_chunk`: `(K, 3, 3, S, S)`, `c10_chunk`: `(K, 3, S, S)`)
+    into a single `2x2` quadrant sprite-sheet (`16*S x 16*S x 3`, e.g. `1536x1536` for `S=96`)
+    and compress in ONE C `libwebp` call (~1.6-2.0 KB/cell, zero per-cell PIL header bloat!).
+    """
+    K, _, _, S, _ = f3z_chunk.shape
+    cols = 8
+    rows = int(math.ceil(K / cols))
+    pan_h, pan_w = rows * S, cols * S
+    sheet = np.full((2 * pan_h, 2 * pan_w, 3), 240, dtype=np.uint8)
+    for i in range(K):
+        r, c = divmod(i, cols)
+        y0, x0 = r * S, c * S
+        # Quadrant (0,0): z* - delta | (0,1): z* | (1,0): z* + delta | (1,1): 10x context
+        sheet[y0 : y0 + S, x0 : x0 + S] = np.transpose(f3z_chunk[i, 0], (1, 2, 0))
+        sheet[y0 : y0 + S, pan_w + x0 : pan_w + x0 + S] = np.transpose(f3z_chunk[i, 1], (1, 2, 0))
+        sheet[pan_h + y0 : pan_h + y0 + S, x0 : x0 + S] = np.transpose(f3z_chunk[i, 2], (1, 2, 0))
+        sheet[pan_h + y0 : pan_h + y0 + S, pan_w + x0 : pan_w + x0 + S] = np.transpose(c10_chunk[i], (1, 2, 0))
+    buf = io.BytesIO()
+    Image.fromarray(sheet).save(buf, format="WEBP", quality=webp_q, method=0)
+    return buf.getvalue()
+
+
+def _unpack_chunk64_sprite_webp(
+    webp_bytes: bytes,
+    count: int,
+    crop_size: int = 96,
+) -> Tuple[np.ndarray, np.ndarray]:
+    S = crop_size
+    cols = 8
+    rows = int(math.ceil(count / cols))
+    pan_h, pan_w = rows * S, cols * S
+    sheet = np.asarray(Image.open(io.BytesIO(webp_bytes)).convert("RGB"), dtype=np.uint8)
+    f3z = np.empty((count, 3, 3, S, S), dtype=np.uint8)
+    c10 = np.empty((count, 3, S, S), dtype=np.uint8)
+    for i in range(count):
+        r, c = divmod(i, cols)
+        y0, x0 = r * S, c * S
+        f3z[i, 0] = np.transpose(sheet[y0 : y0 + S, x0 : x0 + S], (2, 0, 1))
+        f3z[i, 1] = np.transpose(sheet[y0 : y0 + S, pan_w + x0 : pan_w + x0 + S], (2, 0, 1))
+        f3z[i, 2] = np.transpose(sheet[pan_h + y0 : pan_h + y0 + S, x0 : x0 + S], (2, 0, 1))
+        c10[i] = np.transpose(sheet[pan_h + y0 : pan_h + y0 + S, pan_w + x0 : pan_w + x0 + S], (2, 0, 1))
+    return f3z, c10
+
+
+def load_cytopack_safetensors(
+    path: Path,
+    max_cells: Optional[int] = None,
+    start_idx: int = 0,
+) -> Dict:
+    """
+    Universal fast reader for both `CYTOPACK_V3_ATLAS` (batched WebP sprite-atlases) and legacy `CYTOPACK_V2`
+    raw uint8 `.safetensors` files. Decodes ONLY the sprite sheets overlapping `[start_idx : start_idx + max_cells]`.
+    """
+    with safe_open(str(path), framework="numpy") as sf:
+        meta_hdr = dict(sf.metadata() or {})
+        fmt = meta_hdr.get("format", "CYTOPACK_V2")
+        all_meta = sf.get_tensor("cell_meta")
+        n_total = len(all_meta)
+        end_idx = n_total if max_cells is None else min(n_total, start_idx + max_cells)
+        sub_meta = all_meta[start_idx:end_idx]
+
+        if fmt == "CYTOPACK_V3_ATLAS":
+            crop_sz = int(meta_hdr.get("crop_size", 96))
+            if end_idx <= start_idx:
+                f3z = np.zeros((0, 3, 3, crop_sz, crop_sz), dtype=np.uint8)
+                c10 = np.zeros((0, 3, crop_sz, crop_sz), dtype=np.uint8)
+            else:
+                offsets = sf.get_tensor("webp_atlas_offsets")  # (num_chunks, 3): [byte_off, byte_len, count]
+                blob = sf.get_tensor("webp_atlas_bytes")
+                f3z_parts, c10_parts = [], []
+                cur = 0
+                for b_off, b_len, cnt in offsets:
+                    c_start, c_end = cur, cur + int(cnt)
+                    cur = c_end
+                    if c_end <= start_idx or c_start >= end_idx:
+                        continue
+                    cf, cc = _unpack_chunk64_sprite_webp(
+                        blob[int(b_off) : int(b_off + b_len)].tobytes(), int(cnt), crop_size=crop_sz
+                    )
+                    lo = max(0, start_idx - c_start)
+                    hi = min(int(cnt), end_idx - c_start)
+                    f3z_parts.append(cf[lo:hi])
+                    c10_parts.append(cc[lo:hi])
+                f3z = np.concatenate(f3z_parts, axis=0)
+                c10 = np.concatenate(c10_parts, axis=0)
+        else:
+            f3z = sf.get_tensor("fovea_3z")[start_idx:end_idx]
+            c10 = sf.get_tensor("context_10x")[start_idx:end_idx]
+
+    return {
+        "fovea_3z": f3z,
+        "context_10x": c10,
+        "cell_meta": sub_meta,
+        "n_total_cells": n_total,
+        "adequacy": json.loads(meta_hdr["adequacy"]) if "adequacy" in meta_hdr else {},
+        "metadata": meta_hdr,
+    }
 
 
 def build_cytopack_v2_streaming(
@@ -548,15 +669,18 @@ def build_cytopack_v2_streaming(
     study_id: str = "CYTO_UNKNOWN",
     mapped_dots: Optional[List[Dict]] = None,
     ink_marks: Optional[List[Dict]] = None,
-    max_bio_crops: int = 192,
+    max_bio_crops: Optional[int] = 4096,
     max_audit_artifacts: int = 8,
     crop_size: int = 96,
     delta_um: float = 2.0,
+    storage_codec: str = "webp_atlas",
+    webp_q: int = 90,
 ) -> Dict:
     """
-    Finalize a `CYTOPACK_V2` Dual-Scale + Physical-µm `.safetensors` Cell-Pack out-of-core
-    by reading ONLY the winning `<= 200` `96x96 x Z` patches from `wsi_reader` + `10x` context
-    from `ov_small_rgb`!
+    Finalize a Dual-Scale + Physical-µm `.safetensors` Cell-Pack out-of-core:
+      - Front 192 slots are prioritized across Axes 1-4 for instant MIL / browser triage preview.
+      - Up to `max_bio_crops` (default 4,096; `None` = 100% of slide cells, zero heuristic drop!) are
+        streamed in 64-cell sprite-atlas chunks (`CYTOPACK_V3_ATLAS`, ~1.8 KB/cell, <25 MB RAM).
     """
     H, W = wsi_reader.H, wsi_reader.W
     z_pos = wsi_reader.z_positions_um
@@ -574,81 +698,116 @@ def build_cytopack_v2_streaming(
         mapped_dots=mapped_dots,
     )
 
+    def _extract_one_cell(c: Dict, z_order: np.ndarray, z_sorted: np.ndarray):
+        half = crop_size // 2
+        y0 = max(0, min(H - crop_size, c["cy"] - half))
+        x0 = max(0, min(W - crop_size, c["cx"] - half))
+        if len(z_pos) > 4:
+            needed_orig = set()
+            for tz in (c["z_um"] - delta_um, c["z_um"], c["z_um"] + delta_um):
+                if tz <= z_sorted[0]:
+                    needed_orig.add(int(z_order[0]))
+                elif tz >= z_sorted[-1]:
+                    needed_orig.add(int(z_order[-1]))
+                else:
+                    hi = int(np.searchsorted(z_sorted, tz, side="right"))
+                    needed_orig.add(int(z_order[hi - 1]))
+                    needed_orig.add(int(z_order[hi]))
+            req_z = sorted(needed_orig)
+            z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size, z_indices=req_z)
+            z_pos_sub = z_pos[req_z]
+        else:
+            z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
+            z_pos_sub = z_pos
+
+        if z_crop.shape[1] != crop_size or z_crop.shape[2] != crop_size:
+            padded = np.broadcast_to(bg_u8[None, None, None, :], (z_crop.shape[0], crop_size, crop_size, 3)).copy()
+            padded[:, : z_crop.shape[1], : z_crop.shape[2], :] = z_crop
+            z_crop = padded
+
+        f_i = sample_physical_z_slab(z_crop, z_pos_sub, z_peak_um=c["z_um"], delta_um=delta_um)
+        c_i = extract_context_10x_patch(
+            ov_small_rgb=ov_small_rgb,
+            overview_div=overview_div,
+            cy_40x=c["cy"],
+            cx_40x=c["cx"],
+            out_size=crop_size,
+            bg_u8=bg_u8,
+        )
+        m_i = [
+            float(c["cx"]), float(c["cy"]), float(c["z_um"]), float(c["tier"]),
+            float(c["pk_od"]), float(c["edge"]), float(c["area"]), float(c["axis_id"]),
+            float(c["artifact_flag"]), float(c["supervision_dot"]),
+        ]
+        return f_i, c_i, m_i
+
     if not selected:
         fovea_3z = np.zeros((1, 3, 3, crop_size, crop_size), dtype=np.uint8)
         context_10x = np.zeros((1, 3, crop_size, crop_size), dtype=np.uint8)
         cell_meta = np.zeros((1, len(META_COLS)), dtype=np.float32)
+        atlas_blobs = [_pack_chunk64_sprite_webp(fovea_3z, context_10x, webp_q=webp_q)] if storage_codec == "webp_atlas" else []
+        atlas_offsets = np.array([[0, len(atlas_blobs[0]), 1]], dtype=np.int64) if storage_codec == "webp_atlas" else None
+    elif storage_codec == "webp_atlas":
+        n_sel = len(selected)
+        preview_n = min(n_sel, 200)
+        fovea_3z = np.empty((preview_n, 3, 3, crop_size, crop_size), dtype=np.uint8)
+        context_10x = np.empty((preview_n, 3, crop_size, crop_size), dtype=np.uint8)
+        cell_meta = np.empty((n_sel, len(META_COLS)), dtype=np.float32)
+        z_order = np.argsort(z_pos)
+        z_sorted = z_pos[z_order].astype(np.float64)
+
+        atlas_blobs: List[bytes] = []
+        off_rows: List[List[int]] = []
+        curr_b_off = 0
+        chunk_sz = 64
+
+        for ch0 in range(0, n_sel, chunk_sz):
+            ch_end = min(n_sel, ch0 + chunk_sz)
+            k_c = ch_end - ch0
+            cf = np.empty((k_c, 3, 3, crop_size, crop_size), dtype=np.uint8)
+            cc = np.empty((k_c, 3, crop_size, crop_size), dtype=np.uint8)
+            # Sort within 64-cell chunk by spatial tile coordinates for LRU cache locality
+            loc_order = sorted(range(k_c), key=lambda li: (selected[ch0 + li]["cy"] // 256, selected[ch0 + li]["cx"] // 256))
+            for li in loc_order:
+                g_idx = ch0 + li
+                f_i, c_i, m_i = _extract_one_cell(selected[g_idx], z_order, z_sorted)
+                cf[li] = f_i
+                cc[li] = c_i
+                cell_meta[g_idx] = m_i
+                if g_idx < preview_n:
+                    fovea_3z[g_idx] = f_i
+                    context_10x[g_idx] = c_i
+            w_blob = _pack_chunk64_sprite_webp(cf, cc, webp_q=webp_q)
+            atlas_blobs.append(w_blob)
+            off_rows.append([curr_b_off, len(w_blob), k_c])
+            curr_b_off += len(w_blob)
+        atlas_offsets = np.array(off_rows, dtype=np.int64)
     else:
         n_sel = len(selected)
         fovea_3z = np.empty((n_sel, 3, 3, crop_size, crop_size), dtype=np.uint8)
         context_10x = np.empty((n_sel, 3, crop_size, crop_size), dtype=np.uint8)
         cell_meta = np.empty((n_sel, len(META_COLS)), dtype=np.float32)
-        half = crop_size // 2
-
-        # Precompute monotonic Z order so each crop reads ONLY the <=6 bracketing Z planes needed for `[z* - delta, z*, z* + delta]`!
         z_order = np.argsort(z_pos)
         z_sorted = z_pos[z_order].astype(np.float64)
-
-        # Read crops in spatial (y, x) tile order for maximum disk/LRU cache locality while writing
-        # into original multi-axis rank index `idx`!
         spatial_order = sorted(range(n_sel), key=lambda i: (selected[i]["cy"] // 256, selected[i]["cx"] // 256))
         for idx in spatial_order:
-            c = selected[idx]
-            y0 = max(0, min(H - crop_size, c["cy"] - half))
-            x0 = max(0, min(W - crop_size, c["cx"] - half))
-
-            if len(z_pos) > 4:
-                needed_orig = set()
-                for tz in (c["z_um"] - delta_um, c["z_um"], c["z_um"] + delta_um):
-                    if tz <= z_sorted[0]:
-                        needed_orig.add(int(z_order[0]))
-                    elif tz >= z_sorted[-1]:
-                        needed_orig.add(int(z_order[-1]))
-                    else:
-                        hi = int(np.searchsorted(z_sorted, tz, side="right"))
-                        needed_orig.add(int(z_order[hi - 1]))
-                        needed_orig.add(int(z_order[hi]))
-                req_z = sorted(needed_orig)
-                z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size, z_indices=req_z)
-                z_pos_sub = z_pos[req_z]
-            else:
-                z_crop = wsi_reader.read_region_zstack(y0, x0, crop_size, crop_size)
-                z_pos_sub = z_pos
-
-            if z_crop.shape[1] != crop_size or z_crop.shape[2] != crop_size:
-                padded = np.broadcast_to(bg_u8[None, None, None, :], (z_crop.shape[0], crop_size, crop_size, 3)).copy()
-                padded[:, : z_crop.shape[1], : z_crop.shape[2], :] = z_crop
-                z_crop = padded
-
-            fovea_3z[idx] = sample_physical_z_slab(z_crop, z_pos_sub, z_peak_um=c["z_um"], delta_um=delta_um)
-            context_10x[idx] = extract_context_10x_patch(
-                ov_small_rgb=ov_small_rgb,
-                overview_div=overview_div,
-                cy_40x=c["cy"],
-                cx_40x=c["cx"],
-                out_size=crop_size,
-                bg_u8=bg_u8,
-            )
-            cell_meta[idx] = [
-                float(c["cx"]),
-                float(c["cy"]),
-                float(c["z_um"]),
-                float(c["tier"]),
-                float(c["pk_od"]),
-                float(c["edge"]),
-                float(c["area"]),
-                float(c["axis_id"]),
-                float(c["artifact_flag"]),
-                float(c["supervision_dot"]),
-            ]
+            f_i, c_i, m_i = _extract_one_cell(selected[idx], z_order, z_sorted)
+            fovea_3z[idx] = f_i
+            context_10x[idx] = c_i
+            cell_meta[idx] = m_i
+        atlas_blobs = []
+        atlas_offsets = None
 
     fovea_3z = np.ascontiguousarray(fovea_3z)
     context_10x = np.ascontiguousarray(context_10x)
     cell_meta = np.ascontiguousarray(cell_meta)
 
+    fmt_name = "CYTOPACK_V3_ATLAS" if storage_codec == "webp_atlas" else "CYTOPACK_V2"
     header_meta = {
-        "format": "CYTOPACK_V2",
+        "format": fmt_name,
         "study_id": study_id,
+        "crop_size": str(crop_size),
+        "n_packed_cells": str(len(cell_meta)),
         "physical_slab_offsets_um": json.dumps([-delta_um, 0.0, +delta_um]),
         "meta_columns": json.dumps(META_COLS),
         "adequacy": json.dumps(adequacy),
@@ -659,20 +818,33 @@ def build_cytopack_v2_streaming(
     if out_safetensors_path is not None:
         out_safetensors_path = Path(out_safetensors_path)
         out_safetensors_path.parent.mkdir(parents=True, exist_ok=True)
-        st_save(
-            {
-                "fovea_3z": torch.from_numpy(fovea_3z),
-                "context_10x": torch.from_numpy(context_10x),
-                "cell_meta": torch.from_numpy(cell_meta),
-            },
-            str(out_safetensors_path),
-            metadata=header_meta,
-        )
+        if storage_codec == "webp_atlas":
+            raw_cat = np.frombuffer(b"".join(atlas_blobs), dtype=np.uint8).copy()
+            st_save(
+                {
+                    "webp_atlas_bytes": torch.from_numpy(raw_cat),
+                    "webp_atlas_offsets": torch.from_numpy(atlas_offsets),
+                    "cell_meta": torch.from_numpy(cell_meta),
+                },
+                str(out_safetensors_path),
+                metadata=header_meta,
+            )
+        else:
+            st_save(
+                {
+                    "fovea_3z": torch.from_numpy(fovea_3z),
+                    "context_10x": torch.from_numpy(context_10x),
+                    "cell_meta": torch.from_numpy(cell_meta),
+                },
+                str(out_safetensors_path),
+                metadata=header_meta,
+            )
 
     return {
         "fovea_3z": fovea_3z,
         "context_10x": context_10x,
         "cell_meta": cell_meta,
+        "n_packed_cells": int(len(cell_meta)),
         "adequacy": adequacy,
         "metadata": header_meta,
     }

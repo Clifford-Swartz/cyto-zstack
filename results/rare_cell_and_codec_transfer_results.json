@@ -1,0 +1,138 @@
+{
+  "cohort": {
+    "n_stacks": 1159,
+    "n_patient_slides": 169,
+    "cv": "5-fold strictly slide-disjoint"
+  },
+  "cytopack_v3_atlas_compression": {
+    "raw_3z_slab_128px_kb": 144.0,
+    "webp_q90_4panel_128px_kb": 9.26,
+    "est_96px_cell_kb": 5.21,
+    "psnr_db": 40.0,
+    "est_10000_cell_whole_slide_96px_mb": 53.34,
+    "heuristic_cells_dropped_on_disk": 0
+  },
+  "pretrained_vit_3z_scout_5fold": {
+    "trained_on": "CYTOPACK_V3_ATLAS (WebP q=90 compressed)",
+    "eval_on_compressed_acc_4class_pct": 79.47,
+    "eval_on_raw_zeroshot_acc_4class_pct": 79.12,
+    "eval_on_compressed_macro_f1_pct": 74.09,
+    "eval_on_raw_zeroshot_macro_f1_pct": 74.24,
+    "eval_on_compressed_hsil_auroc": 0.9489,
+    "eval_on_raw_zeroshot_hsil_auroc": 0.9452,
+    "raw_vs_compressed_pred_agreement_pct": 93.87,
+    "raw_vs_compressed_logit_cosine_sim": 0.974,
+    "scout_head_10000_cells_ms": 36.58
+  },
+  "rare_cell_sieve_recall_vs_heuristic": {
+    "top_2pct_budget": {
+      "cells_kept_per_10k_slide": 200,
+      "1_cancer_cell_recall_heuristic_pct": 7.64,
+      "1_cancer_cell_recall_learned_scout_pct": 60.65,
+      "3_cancer_cells_slide_recall_heuristic_pct": 21.21,
+      "3_cancer_cells_slide_recall_learned_scout_pct": 93.91
+    },
+    "top_5pct_budget": {
+      "cells_kept_per_10k_slide": 500,
+      "1_cancer_cell_recall_heuristic_pct": 13.43,
+      "1_cancer_cell_recall_learned_scout_pct": 80.79,
+      "3_cancer_cells_slide_recall_heuristic_pct": 35.11,
+      "3_cancer_cells_slide_recall_learned_scout_pct": 99.29
+    },
+    "top_10pct_budget": {
+      "cells_kept_per_10k_slide": 1000,
+      "1_cancer_cell_recall_heuristic_pct": 18.98,
+      "1_cancer_cell_recall_learned_scout_pct": 89.58,
+      "3_cancer_cells_slide_recall_heuristic_pct": 46.82,
+      "3_cancer_cells_slide_recall_learned_scout_pct": 99.89
+    }
+  },
+  "czs_codec_lockin_ablation_3x3": {
+    "n_stacks": 1159,
+    "n_slides": 169,
+    "sizes_kb": {
+      "raw_rgb": 528.0,
+      "orig_jpeg": 18.69,
+      "czs_std_q86_rmse9": 9.9,
+      "czs_aggr_q32_rmse22": 1.89
+    },
+    "slab_psnr_db": {
+      "czs_std": 38.07,
+      "czs_aggr": 30.62
+    },
+    "tier_counts": {
+      "czs_std": [
+        0,
+        0,
+        0
+      ],
+      "czs_aggr": [
+        0,
+        0,
+        0
+      ]
+    },
+    "cross_domain_matrix": {
+      "RAW": {
+        "RAW": {
+          "acc_4class_pct": 78.77,
+          "hsil_auroc": 0.9485,
+          "pred_agreement_vs_native_pct": 100.0,
+          "logit_cosine_vs_native": 1.0
+        },
+        "CZS_STD": {
+          "acc_4class_pct": 78.69,
+          "hsil_auroc": 0.9476,
+          "pred_agreement_vs_native_pct": 98.79,
+          "logit_cosine_vs_native": 0.9989
+        },
+        "CZS_AGGR": {
+          "acc_4class_pct": 77.39,
+          "hsil_auroc": 0.9447,
+          "pred_agreement_vs_native_pct": 91.72,
+          "logit_cosine_vs_native": 0.9659
+        }
+      },
+      "CZS_STD": {
+        "RAW": {
+          "acc_4class_pct": 78.43,
+          "hsil_auroc": 0.9523,
+          "pred_agreement_vs_native_pct": 98.71,
+          "logit_cosine_vs_native": 0.9989
+        },
+        "CZS_STD": {
+          "acc_4class_pct": 78.26,
+          "hsil_auroc": 0.9521,
+          "pred_agreement_vs_native_pct": 100.0,
+          "logit_cosine_vs_native": 1.0
+        },
+        "CZS_AGGR": {
+          "acc_4class_pct": 77.14,
+          "hsil_auroc": 0.945,
+          "pred_agreement_vs_native_pct": 91.54,
+          "logit_cosine_vs_native": 0.9648
+        }
+      },
+      "CZS_AGGR": {
+        "RAW": {
+          "acc_4class_pct": 75.67,
+          "hsil_auroc": 0.9414,
+          "pred_agreement_vs_native_pct": 92.58,
+          "logit_cosine_vs_native": 0.9761
+        },
+        "CZS_STD": {
+          "acc_4class_pct": 75.84,
+          "hsil_auroc": 0.9409,
+          "pred_agreement_vs_native_pct": 92.75,
+          "logit_cosine_vs_native": 0.9767
+        },
+        "CZS_AGGR": {
+          "acc_4class_pct": 76.27,
+          "hsil_auroc": 0.941,
+          "pred_agreement_vs_native_pct": 100.0,
+          "logit_cosine_vs_native": 1.0
+        }
+      }
+    }
+  }
+}

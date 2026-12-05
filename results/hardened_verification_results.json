@@ -6,7 +6,7 @@
         "planes": 4,
         "stream_psnr_db": 40.83,
         "czs_kb": 36.1,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 65.7,
         "phi_leaks": 0
       },
       "Roche_Ventana_BIF": {
@@ -14,7 +14,7 @@
         "planes": 4,
         "stream_psnr_db": 41.57,
         "czs_kb": 39.5,
-        "cellpack_kb": 2485.6,
+        "cellpack_kb": 77.1,
         "phi_leaks": 0
       },
       "3DHISTECH_Pannoramic_MRXS": {
@@ -22,7 +22,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 81.8,
         "phi_leaks": 0
       },
       "Zeiss_Axioscan7_CZI": {
@@ -30,7 +30,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 81.8,
         "phi_leaks": 0
       },
       "Olympus_Evident_VSI_ETS": {
@@ -38,7 +38,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 81.8,
         "phi_leaks": 0
       },
       "DICOM_Supp145_WSI": {
@@ -46,7 +46,7 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 81.8,
         "phi_leaks": 0
       },
       "Philips_UFS_iSyntax": {
@@ -54,20 +54,20 @@
         "planes": 4,
         "stream_psnr_db": 42.06,
         "czs_kb": 42.6,
-        "cellpack_kb": 2377.6,
+        "cellpack_kb": 81.8,
         "phi_leaks": 0
       },
       "Hologic_Genius_EDOF_TIF": {
         "detected_vendor": "Hologic Genius Digital Diagnostics (.tif)",
         "planes": 1,
         "stream_psnr_db": 99.0,
-        "czs_kb": 6.7,
-        "cellpack_kb": 324.9,
+        "czs_kb": 10.8,
+        "cellpack_kb": 18.3,
         "phi_leaks": 0
       }
     },
     "bma_464mb_wsi_peak_heap_mb": 48.5,
-    "bma_czs_mb": 1.115
+    "bma_czs_mb": 1.116
   },
   "prewipe_circular_registration": {
     "ncc_confidence": 0.986,
@@ -85,12 +85,12 @@
   "artifact_guard_and_mil_gpu": {
     "quarantined_artifacts_detected": 2,
     "max_artifact_mil_attention": 0.0,
-    "cross_scanner_stain_cosine_sim": 0.9999,
+    "cross_scanner_stain_cosine_sim": 0.995,
     "gpu_device": "AMD Radeon RX 7900 XTX",
     "post_test_vram_mb": 140.0
   },
   "viewer_triage_and_api": {
-    "triage_bundle_kb": 236.7,
+    "triage_bundle_kb": 244.3,
     "packs_exported": 2,
     "http_label_roundtrip_ok": true
   }

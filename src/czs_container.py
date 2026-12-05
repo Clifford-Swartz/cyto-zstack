@@ -491,7 +491,7 @@ def encode_czs(
     glass_od_thresh: float = 0.14,
     glass_rmse_max: float = 6.5,
     tier1_block32_rmse_max: float = 9.0,
-    webp_q: int = 86,
+    webp_q: int = 90,
     crf_3d: int = 20,
 ) -> Dict:
     """
@@ -709,9 +709,11 @@ class CZSReader:
         self._ml_objects: Optional[List[Dict]] = None
         self._overview_full: Optional[np.ndarray] = None
         self._atlas_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._webp_atlas_cache: OrderedDict[int, np.ndarray] = OrderedDict()
 
     def close(self):
         self._atlas_cache.clear()
+        self._webp_atlas_cache.clear()
         if self._fp and not self._fp.closed:
             self._fp.close()
 
@@ -735,7 +737,7 @@ class CZSReader:
             for i in range(0, len(raw_dir), entry_sz)
         ]
         # Expose logical 3-tier taxonomy (0=glass, 1=monolayer, 2=3D brick) to all callers
-        self._tile_dir = [(2 if t == 3 else t, off, blen) for (t, off, blen) in self._tile_dir_raw]
+        self._tile_dir = [(2 if t == 3 else (1 if t == 4 else t), off, blen) for (t, off, blen) in self._tile_dir_raw]
 
         self._fp.seek(self.ml_index_offset)
         (ml_len,) = struct.unpack("<I", self._fp.read(4))
@@ -806,9 +808,38 @@ class CZSReader:
             s_hat = np.array(Image.open(io.BytesIO(s_webp)).convert("RGB"), dtype=np.uint8)
             if not full_3d:
                 return s_hat, 1, blen
+            if self.Z == 1 or z_len == 0:
+                return s_hat[None], 1, blen
             z_grid = np.frombuffer(zlib.decompress(blob[4 : 4 + z_len]), dtype=np.uint8).reshape(gh, gw)
             vol = predict_tier1_volume(s_hat, z_grid, Z=self.Z, i0_per_z=self.i0_per_z_f, dz_um=self.dz_um, psf_k=self.psf_k)
             return vol, 1, blen
+
+        if tier == 4:
+            # Shared window-atlas Tier-1 WebP monolayer (eliminates per-tile PIL/WebP overhead on dense slides)
+            atlas_off, r_slot, c_slot, z_len, gh, gw = struct.unpack("<QBBHBB", blob[:14])
+            atlas_rgb = self._webp_atlas_cache.get(atlas_off)
+            b_extra = 0
+            if atlas_rgb is not None:
+                self._webp_atlas_cache.move_to_end(atlas_off)
+            else:
+                self._fp.seek(atlas_off)
+                (w_len,) = struct.unpack("<I", self._fp.read(4))
+                w_bytes = self._fp.read(w_len)
+                b_extra = 4 + w_len
+                atlas_rgb = np.asarray(Image.open(io.BytesIO(w_bytes)).convert("RGB"), dtype=np.uint8)
+                if len(self._webp_atlas_cache) >= 8:
+                    self._webp_atlas_cache.popitem(last=False)
+                self._webp_atlas_cache[atlas_off] = atlas_rgb
+            ry0 = r_slot * self.tile_size
+            rx0 = c_slot * self.tile_size
+            s_hat = atlas_rgb[ry0 : ry0 + th, rx0 : rx0 + tw, :]
+            if not full_3d:
+                return s_hat, 1, blen + b_extra
+            if self.Z == 1 or z_len == 0:
+                return s_hat[None], 1, blen + b_extra
+            z_grid = np.frombuffer(zlib.decompress(blob[14 : 14 + z_len]), dtype=np.uint8).reshape(gh, gw)
+            vol = predict_tier1_volume(s_hat, z_grid, Z=self.Z, i0_per_z=self.i0_per_z_f, dz_um=self.dz_um, psf_k=self.psf_k)
+            return vol, 1, blen + b_extra
 
         if tier == 3:
             # Shared window-atlas 3D brick (O(1) slice with bounded 6-atlas LRU cache)
@@ -1038,7 +1069,7 @@ def encode_czs_streaming(
     glass_od_thresh: float = 0.14,
     glass_rmse_max: float = 6.5,
     tier1_block32_rmse_max: float = 9.0,
-    webp_q: int = 86,
+    webp_q: int = 88,
     crf_3d: int = 20,
     mask_coverslip_ink: bool = True,
     window_hook=None,
@@ -1100,6 +1131,7 @@ def encode_czs_streaming(
         f.write(struct.pack("<I", len(ov_bytes)))
         f.write(ov_bytes)
         curr_abs_offset = payload_base_offset
+        tier1_bytes_acc = 0
         tier2_bytes_acc = 0
 
         import torch as _torch
@@ -1113,11 +1145,11 @@ def encode_czs_streaming(
         queued_hevc_count = 0
 
         def _flush_hevc_wave():
-            nonlocal curr_abs_offset, tier2_bytes_acc, queued_hevc_count
+            nonlocal curr_abs_offset, tier1_bytes_acc, tier2_bytes_acc, queued_hevc_count
             if not pending_win_writes:
                 return
             hevc_jobs = []
-            for _enc_list, single_t2_list, atlas_specs in pending_win_writes:
+            for _t1_atlases, _enc_list, single_t2_list, atlas_specs in pending_win_writes:
                 for _tid, _th_j, _tw_j, sub_arr in single_t2_list:
                     hevc_jobs.append((0, sub_arr))
                 for _ah, _aw, _a_cols, _chunk_tids, atlas_arr in atlas_specs:
@@ -1130,12 +1162,26 @@ def encode_czs_streaming(
             )
             res_iter = iter(hevc_results)
 
-            for enc_list, single_t2_list, atlas_specs in pending_win_writes:
+            for t1_atlases, enc_list, single_t2_list, atlas_specs in pending_win_writes:
+                for webp_bytes, _a_cols_t1, tile_entries in t1_atlases:
+                    atlas_off = curr_abs_offset
+                    w_blob = struct.pack("<I", len(webp_bytes)) + webp_bytes
+                    f.write(w_blob)
+                    curr_abs_offset += len(w_blob)
+                    tier1_bytes_acc += len(w_blob)
+                    for tid, r_sl, c_sl, zc_b, gh_t, gw_t in tile_entries:
+                        desc = struct.pack("<QBBHBB", atlas_off, r_sl, c_sl, len(zc_b), gh_t, gw_t) + zc_b
+                        abs_tile_dir[tid] = (4, curr_abs_offset, len(desc))
+                        f.write(desc)
+                        curr_abs_offset += len(desc)
+                        tier1_bytes_acc += len(desc)
                 for tid, tier, blob in enc_list:
                     abs_tile_dir[tid] = (tier, curr_abs_offset, len(blob))
                     f.write(blob)
                     curr_abs_offset += len(blob)
-                    if tier == 2:
+                    if tier == 1:
+                        tier1_bytes_acc += len(blob)
+                    elif tier == 2:
                         tier2_bytes_acc += len(blob)
                 for tid, th_j, tw_j, _sub_arr in single_t2_list:
                     blob = struct.pack("<HH", th_j, tw_j) + next(res_iter)
@@ -1331,8 +1377,9 @@ def encode_czs_streaming(
                             webp_q, crf_3d, grid_div,
                         ))
 
-                # Unified CPU (ATen OpenMP) / GPU batched Tier-1 routing + Async 16-Tile Sub-Atlas Tier-2 HEVC!
+                # Unified CPU (ATen OpenMP) / GPU batched Tier-1 Sub-Atlas WebP + Async Sub-Atlas Tier-2 HEVC!
                 encoded_by_pos = {}
+                t1_atlas_specs_win = []
                 t2_atlas_jobs = []
 
                 if non_glass_jobs and Z >= 2:
@@ -1345,10 +1392,17 @@ def encode_czs_streaming(
                     if full_idxs:
                         gh_f = max(2, int(math.ceil(tile_size / grid_div)))
                         gw_f = max(2, int(math.ceil(tile_size / grid_div)))
-                        z_grids_full = [
-                            np.asarray(Image.fromarray(non_glass_jobs[ji][7]).resize((gw_f, gh_f), Image.Resampling.BILINEAR), dtype=np.uint8)
-                            for ji in full_idxs
-                        ]
+                        if tile_size % grid_div == 0:
+                            z_stack_px = np.stack([non_glass_jobs[ji][7] for ji in full_idxs], axis=0)
+                            z_grids_arr = np.round(
+                                z_stack_px.reshape(len(full_idxs), gh_f, grid_div, gw_f, grid_div).mean(axis=(2, 4))
+                            ).astype(np.uint8)
+                            z_grids_full = [z_grids_arr[i] for i in range(len(full_idxs))]
+                        else:
+                            z_grids_full = [
+                                np.asarray(Image.fromarray(non_glass_jobs[ji][7]).resize((gw_f, gh_f), Image.Resampling.BILINEAR), dtype=np.uint8)
+                                for ji in full_idxs
+                            ]
                         if Z >= 3:
                             is_obvious_t2 = fast_batch_tier2_short_circuit(
                                 [non_glass_jobs[ji][3] for ji in full_idxs],
@@ -1370,52 +1424,161 @@ def encode_czs_streaming(
                             else:
                                 t1_cand_items.append((ji, z_grids_full[loc_i]))
 
-                        if t1_cand_items:
-                            def _prep_webp_cand(item):
-                                ji, zg_j = item
+                        if len(t1_cand_items) == 1:
+                            ji, zg_j = t1_cand_items[0]
+                            jb = non_glass_jobs[ji]
+                            zc_j = zlib.compress(zg_j.tobytes(), level=6)
+                            sb_j = io.BytesIO()
+                            Image.fromarray(jb[6]).save(sb_j, format="WEBP", quality=webp_q, method=0)
+                            sw_j = sb_j.getvalue()
+                            sh_j = np.asarray(Image.open(io.BytesIO(sw_j)).convert("RGB"), dtype=np.uint8)
+                            ok_t1 = gpu_batch_verify_tier1_candidates(
+                                [jb[3]], [sh_j], [zg_j],
+                                i0_per_z_f=i0_per_z_f, dz_um=dz_um, psf_k=psf_k,
+                                rmse_max=tier1_block32_rmse_max, device=accel_dev,
+                            )[0]
+                            if ok_t1:
+                                encoded_by_pos[(jb[0], jb[1])] = (
+                                    jb[2], 1, struct.pack("<HBB", len(zc_j), gh_f, gw_f) + zc_j + sw_j
+                                )
+                            else:
+                                t2_atlas_jobs.append(jb)
+                        elif len(t1_cand_items) >= 2:
+                            def _pack_and_verify_t1_atlas(items):
+                                k_it = len(items)
+                                a_cols = max(1, int(math.ceil(math.sqrt(k_it))))
+                                a_rows = int(math.ceil(k_it / a_cols))
+                                atlas_arr = np.empty((a_rows * tile_size, a_cols * tile_size, 3), dtype=np.uint8)
+                                last_sh = non_glass_jobs[items[-1][0]][6]
+                                for sl_i in range(a_rows * a_cols):
+                                    r_s, c_s = divmod(sl_i, a_cols)
+                                    src_sh = non_glass_jobs[items[sl_i][0]][6] if sl_i < k_it else last_sh
+                                    atlas_arr[r_s * tile_size : (r_s + 1) * tile_size, c_s * tile_size : (c_s + 1) * tile_size] = src_sh
+                                w_buf = io.BytesIO()
+                                Image.fromarray(atlas_arr).save(w_buf, format="WEBP", quality=webp_q, method=0)
+                                w_bytes = w_buf.getvalue()
+                                dec_arr = np.asarray(Image.open(io.BytesIO(w_bytes)).convert("RGB"), dtype=np.uint8)
+                                sh_slices = [
+                                    dec_arr[(i // a_cols) * tile_size : (i // a_cols + 1) * tile_size, (i % a_cols) * tile_size : (i % a_cols + 1) * tile_size]
+                                    for i in range(k_it)
+                                ]
+                                ok_flags = gpu_batch_verify_tier1_candidates(
+                                    [non_glass_jobs[it[0]][3] for it in items],
+                                    sh_slices,
+                                    [it[1] for it in items],
+                                    i0_per_z_f=i0_per_z_f, dz_um=dz_um, psf_k=psf_k,
+                                    rmse_max=tier1_block32_rmse_max, device=accel_dev,
+                                )
+                                return w_bytes, a_cols, ok_flags
+
+                            w_bytes_all, a_cols_all, is_t1 = _pack_and_verify_t1_atlas(t1_cand_items)
+                            passed = []
+                            for sl_i, (ok_t1, (ji, zg_j)) in enumerate(zip(is_t1, t1_cand_items)):
+                                if ok_t1:
+                                    passed.append((sl_i, ji, zg_j))
+                                else:
+                                    t2_atlas_jobs.append(non_glass_jobs[ji])
+
+                            if len(passed) == 1:
+                                _sl_i, ji, zg_j = passed[0]
                                 jb = non_glass_jobs[ji]
                                 zc_j = zlib.compress(zg_j.tobytes(), level=6)
                                 sb_j = io.BytesIO()
                                 Image.fromarray(jb[6]).save(sb_j, format="WEBP", quality=webp_q, method=0)
                                 sw_j = sb_j.getvalue()
-                                sh_j = np.asarray(Image.open(io.BytesIO(sw_j)), dtype=np.uint8)
-                                return (ji, zg_j, zc_j, sw_j, sh_j)
-
-                            t1_prepped = (
-                                list(pool.map(_prep_webp_cand, t1_cand_items))
-                                if len(t1_cand_items) >= 12
-                                else [_prep_webp_cand(it) for it in t1_cand_items]
-                            )
-                            is_t1 = gpu_batch_verify_tier1_candidates(
-                                [non_glass_jobs[p[0]][3] for p in t1_prepped],
-                                [p[4] for p in t1_prepped],
-                                [p[1] for p in t1_prepped],
-                                i0_per_z_f=i0_per_z_f,
-                                dz_um=dz_um,
-                                psf_k=psf_k,
-                                rmse_max=tier1_block32_rmse_max,
-                                device=accel_dev,
-                            )
-                            for ok_t1, (ji, _zg, zc_j, sw_j, _sh) in zip(is_t1, t1_prepped):
-                                jb = non_glass_jobs[ji]
-                                if ok_t1:
+                                sh_j = np.asarray(Image.open(io.BytesIO(sw_j)).convert("RGB"), dtype=np.uint8)
+                                if gpu_batch_verify_tier1_candidates(
+                                    [jb[3]], [sh_j], [zg_j], i0_per_z_f=i0_per_z_f, dz_um=dz_um, psf_k=psf_k,
+                                    rmse_max=tier1_block32_rmse_max, device=accel_dev
+                                )[0]:
                                     encoded_by_pos[(jb[0], jb[1])] = (
                                         jb[2], 1, struct.pack("<HBB", len(zc_j), gh_f, gw_f) + zc_j + sw_j
                                     )
                                 else:
                                     t2_atlas_jobs.append(jb)
+                            elif len(passed) >= 2:
+                                # If <50% of candidates passed, repack winners tightly so no failed Tier-2 pixels sit in the Tier-1 atlas
+                                if len(passed) * 2 < len(t1_cand_items):
+                                    sub_items = [(ji, zg_j) for (_sl_i, ji, zg_j) in passed]
+                                    w_bytes_sub, a_cols_sub, is_sub = _pack_and_verify_t1_atlas(sub_items)
+                                    entries_t1 = []
+                                    for sl_sub, (ok_s, (ji, zg_j)) in enumerate(zip(is_sub, sub_items)):
+                                        jb = non_glass_jobs[ji]
+                                        if ok_s:
+                                            r_s, c_s = divmod(sl_sub, a_cols_sub)
+                                            zc_j = zlib.compress(zg_j.tobytes(), level=6)
+                                            tile_tiers[g_ty0 + jb[0], g_tx0 + jb[1]] = 1
+                                            win_tiers[jb[0], jb[1]] = 1
+                                            entries_t1.append((jb[2], r_s, c_s, zc_j, gh_f, gw_f))
+                                        else:
+                                            t2_atlas_jobs.append(jb)
+                                    if entries_t1:
+                                        t1_atlas_specs_win.append((w_bytes_sub, a_cols_sub, entries_t1))
+                                else:
+                                    entries_t1 = []
+                                    for sl_i, ji, zg_j in passed:
+                                        jb = non_glass_jobs[ji]
+                                        r_s, c_s = divmod(sl_i, a_cols_all)
+                                        zc_j = zlib.compress(zg_j.tobytes(), level=6)
+                                        tile_tiers[g_ty0 + jb[0], g_tx0 + jb[1]] = 1
+                                        win_tiers[jb[0], jb[1]] = 1
+                                        entries_t1.append((jb[2], r_s, c_s, zc_j, gh_f, gw_f))
+                                    t1_atlas_specs_win.append((w_bytes_all, a_cols_all, entries_t1))
 
                     if edge_jobs:
                         for lty, ltx, tid, tier, blob in pool.map(_route_and_encode_tile_job, edge_jobs):
                             encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
                 elif non_glass_jobs:
-                    # Fast Z == 1 single-plane / EDOF vectorized WebP path (zero Gaussian blurs or per-tile zlib overhead!)
-                    def _enc_z1_fast(jb):
+                    # Fast Z == 1 single-plane / EDOF batched Window WebP Sub-Atlas (1 PIL call per window instead of 64!)
+                    full_z1 = [jb for jb in non_glass_jobs if jb[3].shape[1] == tile_size and jb[3].shape[2] == tile_size]
+                    edge_z1 = [jb for jb in non_glass_jobs if jb[3].shape[1] != tile_size or jb[3].shape[2] != tile_size]
+
+                    if len(full_z1) >= 2:
+                        k_z1 = len(full_z1)
+                        a_cols_z1 = max(1, int(math.ceil(math.sqrt(k_z1))))
+                        a_rows_z1 = int(math.ceil(k_z1 / a_cols_z1))
+                        atlas_z1 = np.empty((a_rows_z1 * tile_size, a_cols_z1 * tile_size, 3), dtype=np.uint8)
+                        orig_tiles_z1 = np.empty((k_z1, tile_size, tile_size, 3), dtype=np.uint8)
+                        for sl_i in range(a_rows_z1 * a_cols_z1):
+                            r_s, c_s = divmod(sl_i, a_cols_z1)
+                            src_sh = full_z1[sl_i][6] if sl_i < k_z1 else full_z1[-1][6]
+                            atlas_z1[r_s * tile_size : (r_s + 1) * tile_size, c_s * tile_size : (c_s + 1) * tile_size] = src_sh
+                            if sl_i < k_z1:
+                                orig_tiles_z1[sl_i] = src_sh
+                        wb_z1 = io.BytesIO()
+                        Image.fromarray(atlas_z1).save(wb_z1, format="WEBP", quality=webp_q, method=0)
+                        wbytes_z1 = wb_z1.getvalue()
+                        dec_z1 = np.asarray(Image.open(io.BytesIO(wbytes_z1)).convert("RGB"), dtype=np.uint8)
+                        dec_tiles_z1 = np.stack(
+                            [
+                                dec_z1[(i // a_cols_z1) * tile_size : (i // a_cols_z1 + 1) * tile_size, (i % a_cols_z1) * tile_size : (i % a_cols_z1 + 1) * tile_size]
+                                for i in range(k_z1)
+                            ],
+                            axis=0,
+                        )
+                        diff_z1 = orig_tiles_z1.astype(np.int16) - dec_tiles_z1.astype(np.int16)
+                        nb32 = tile_size // 32
+                        blk_mse_z1 = (diff_z1 * diff_z1).reshape(k_z1, nb32, 32, nb32, 32, 3).mean(axis=(2, 4, 5)).max(axis=(1, 2))
+                        max_mse_lim = float(tier1_block32_rmse_max * tier1_block32_rmse_max)
+                        entries_z1 = []
+                        for sl_i, jb in enumerate(full_z1):
+                            if float(blk_mse_z1[sl_i]) <= max_mse_lim:
+                                r_s, c_s = divmod(sl_i, a_cols_z1)
+                                tile_tiers[g_ty0 + jb[0], g_tx0 + jb[1]] = 1
+                                win_tiers[jb[0], jb[1]] = 1
+                                entries_z1.append((jb[2], r_s, c_s, b"", 0, 0))
+                            else:
+                                sb_hq = io.BytesIO()
+                                Image.fromarray(jb[6]).save(sb_hq, format="WEBP", quality=96, method=0)
+                                encoded_by_pos[(jb[0], jb[1])] = (jb[2], 1, struct.pack("<HBB", 0, 0, 0) + sb_hq.getvalue())
+                        if entries_z1:
+                            t1_atlas_specs_win.append((wbytes_z1, a_cols_z1, entries_z1))
+                        rem_z1 = edge_z1
+                    else:
+                        rem_z1 = non_glass_jobs
+
+                    for jb in rem_z1:
                         lty_j, ltx_j, tid_j, sub_j = jb[0], jb[1], jb[2], jb[3]
-                        th_j, tw_j = sub_j.shape[1], sub_j.shape[2]
-                        gh_j = max(2, int(math.ceil(th_j / grid_div)))
-                        gw_j = max(2, int(math.ceil(tw_j / grid_div)))
-                        zc_j = zlib.compress(b"\x00" * (gh_j * gw_j), level=6)
                         sh_tile = jb[6]
                         sb_j = io.BytesIO()
                         Image.fromarray(sh_tile).save(sb_j, format="WEBP", quality=webp_q, method=0)
@@ -1425,11 +1588,7 @@ def encode_czs_streaming(
                             sb_hq = io.BytesIO()
                             Image.fromarray(sh_tile).save(sb_hq, format="WEBP", quality=96, method=0)
                             sw_j = sb_hq.getvalue()
-                        return (lty_j, ltx_j, tid_j, 1, struct.pack("<HBB", len(zc_j), gh_j, gw_j) + zc_j + sw_j)
-
-                    z1_res = list(pool.map(_enc_z1_fast, non_glass_jobs)) if len(non_glass_jobs) >= 8 else [_enc_z1_fast(j) for j in non_glass_jobs]
-                    for lty, ltx, tid, tier, blob in z1_res:
-                        encoded_by_pos[(lty, ltx)] = (tid, tier, blob)
+                        encoded_by_pos[(lty_j, ltx_j)] = (tid_j, 1, struct.pack("<HBB", 0, 0, 0) + sw_j)
 
                 # Record synchronous `tile_tiers` / `win_tiers` immediately and dispatch lock-free HEVC futures!
                 enc_list_win = []
@@ -1486,8 +1645,8 @@ def encode_czs_streaming(
                         atlas_specs_win.append((ah, aw, a_cols, chunk_tids, atlas_buf))
                         queued_hevc_count += 1
 
-                if enc_list_win or single_t2_win or atlas_specs_win:
-                    pending_win_writes.append((enc_list_win, single_t2_win, atlas_specs_win))
+                if t1_atlas_specs_win or enc_list_win or single_t2_win or atlas_specs_win:
+                    pending_win_writes.append((t1_atlas_specs_win, enc_list_win, single_t2_win, atlas_specs_win))
                     if queued_hevc_count >= 16 or len(pending_win_writes) >= 12:
                         _flush_hevc_wave()
 
@@ -1613,7 +1772,7 @@ def encode_czs_streaming(
         "tier_bytes": {
             "header_and_index_bytes": HEADER_SIZE + len(i0_z_bytes) + 8 + len(comp_dir) + len(comp_ml),
             "overview_bytes": len(ov_bytes),
-            "tier1_bytes": sum(blen for (t, _, blen) in abs_tile_dir if t == 1),
+            "tier1_bytes": tier1_bytes_acc,
             "tier2_bytes": tier2_bytes_acc,
             "total_file_bytes": total_bytes,
         },

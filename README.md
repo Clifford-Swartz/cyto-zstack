@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://clifford-swartz.github.io/cyto-zstack/"><img src="https://img.shields.io/badge/%F0%9F%94%AC_Live_Interactive_Bench-Roll_Focus_%26_3D_Triage-0284c7?style=for-the-badge" alt="Live Interactive Bench" /></a>
-  <a href="Cyto_ZStack_Compression_Whitepaper.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84_Technical_Whitepaper-9--Page_PDF-0f766e?style=for-the-badge" alt="Technical Whitepaper PDF" /></a>
+  <a href="Cyto_ZStack_Compression_Whitepaper.pdf"><img src="https://img.shields.io/badge/%F0%9F%93%84_Technical_Whitepaper-8--Page_PDF-0f766e?style=for-the-badge" alt="Technical Whitepaper PDF" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
@@ -82,6 +82,8 @@ All benchmarks were executed on real public Z-stacks (**ISBI 2015** 20-plane cer
 ### Biological Recall & Inner-Loop GPU Training Speed (`AMD Radeon RX 7900 XTX`, 24 GB)
 
 - **Human `NucleusGT` Retention (`ISBI 2015`, 8 annotated volumes):** **`314 / 314` (`100.0%`)** nuclei retained in Tier 1/2 (`0` dropped into Tier-0 bare glass) and **`314 / 314` (`100.0%`)** indexed in the `.czs` footer.
+- **Zero Codec Lock-In (`RAW` $\leftrightarrow$ `.czs` & `CYTOPACK_V3_ATLAS` Zero-Shot Transfer):** Models trained exclusively on `.czs` archives (`RMSE ≤ 9.0`) transfer zero-shot to raw uncompressed scanner pixels with **`0.9989` logit cosine similarity** (`98.71%` exact class agreement; `0.9523` vs. `0.9485` `HSIL+` AUROC)—proving future inference is never locked into compressed inputs.
+- **Zero-Drop All-Cell `CYTOPACK_V3_ATLAS` + Stage-1 Rare-Cell Scout:** Packs **100% of detected slide cells** (up to `32,000` candidates, `0` heuristic drop) into `WebP q=90` sprite sheets (`40.00 dB`, `~5.2 KB/cell`), lifting 3-cell rare-lesion slide recall on `10,000`-cell slides from `35.1%` (legacy heuristic) to **`99.29%`** at a `5%` budget (**`99.89%`** at `10%`, `36.6 ms` GPU Stage-1 scan).
 - **Out-of-Slide Generalization (`CCCID`, $1,159$ Z-stacks / $169$ patient slides):** Removing empty-glass dilution improved 5-fold patient-stratified classification from **`77.0%` $\rightarrow$ `84.6%`** ($p = 6.28 \times 10^{-9}$).
 - **Inner-Loop Training Latency (`BF16` NVMe $\rightarrow$ H2D $\rightarrow$ Forward/Backward $\rightarrow$ AdamW):**
   - Clinical 20-Layer Tiled JPEG WSI: `2,933.1 ms / slide` (`8.15 hours` per $10,000$ slides)
@@ -129,7 +131,8 @@ Measured out-of-core on a 16-thread desktop/mini-PC CPU (`use_gpu=False`, `< 150
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Whole-Slide Smear / ThinPrep** (`4096×4096×11` `.svs`, `~79%` glass) | `553.6 MB` | `0.60 MB` | **`2.09 s`** *(+`0.16 s` pack)* | **`265.3 MB/s`** | **`~6.9 min`** *(matches non-stop `Aperio GT 450` ~6.5 min)* | `47.10 dB` |
 | **Dense ThinPrep ROI** (`4096×4096×11` `.svs`, `11%` 3D clumps) | `553.6 MB` | `0.71 MB` | **`2.61 s`** *(+`0.17 s` pack)* | **`211.8 MB/s`** | **`~8.6 min`** *(3.5× faster than `AT2` / `Axioscan 7`)* | `46.57 dB` |
-| **Hypercellular Bone Marrow WSI** (`2560×2160×14` `464.5 MB` 16-bit TIFF, `87%` solid 3D) | `232.2 MB` | `1.10 MB` | **`3.22 s`** *(+`0.44 s` pack)* | **`72.1 MB/s`** *(`144 MB/s` 16-bit disk)* | **`~25.4 min`** *(worst-case 87% 3D marrow floor)* | `39.73 dB` |
+| **Argos Real 5-Plane WSI** (`12288×12288×5` `.avs` ROI, `2,375` cells) | `2,264.9 MB` | `19.74 MB` | **`15.51 s`** *(batched Tier-1 WebP atlas)* | **`146.0 MB/s`** | **`3.6×` faster** than per-tile PIL `WebP` (`55.4 s`) | `44.16 dB` *(cell)* |
+| **Hypercellular Bone Marrow WSI** (`2560×2160×14` `464.5 MB` 16-bit TIFF, `87%` solid 3D) | `232.2 MB` | `1.12 MB` | **`3.22 s`** *(+`0.44 s` pack)* | **`72.1 MB/s`** *(`144 MB/s` 16-bit disk)* | **`~25.4 min`** *(worst-case 87% 3D marrow floor)* | `39.73 dB` |
 
 ### Wild Hospital & Manufacturer Firmware Verification (`results/wild_scanner_verification.json`)
 

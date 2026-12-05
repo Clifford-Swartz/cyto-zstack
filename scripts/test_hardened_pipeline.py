@@ -38,6 +38,7 @@ from src.cellpack import (
     build_cytopack_v2_from_array,
     build_cytopack_v2_streaming,
     evaluate_bethesda_adequacy,
+    load_cytopack_safetensors,
     sample_physical_z_slab,
 )
 from src.czs_container import CZSReader, encode_czs_streaming
@@ -427,11 +428,11 @@ def test_5_export_viewer_triage_pack_and_http_api() -> dict:
 
     # Pack 1: Real UCL Bone Marrow Aspirate AML (`pos005_1.tiff`, 0.5 µm Z-step)
     bma_st_path = TMP_TEST / "bma_streamed.safetensors"
-    with safe_open(str(bma_st_path), framework="numpy") as sf:
-        f3z = sf.get_tensor("fovea_3z")[:24]
-        c10 = sf.get_tensor("context_10x")[:24]
-        meta = sf.get_tensor("cell_meta")[:24]
-        adeq = json.loads(sf.metadata()["adequacy"])
+    bma_loaded = load_cytopack_safetensors(bma_st_path, max_cells=24)
+    f3z = bma_loaded["fovea_3z"]
+    c10 = bma_loaded["context_10x"]
+    meta = bma_loaded["cell_meta"]
+    adeq = bma_loaded["adequacy"]
 
     cells_bma = []
     for i in range(len(f3z)):

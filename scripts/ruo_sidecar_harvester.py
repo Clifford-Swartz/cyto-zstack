@@ -48,7 +48,7 @@ def ingest_one_slide(
     prewipe_macro_path: Optional[Path] = None,
     quiet_seconds: float = 0.2,
     macro_block_hw: int = 1024,
-    max_bio_crops: int = 192,
+    max_bio_crops: Optional[int] = 4096,
     purge_source: bool = False,
     use_gpu: bool = False,
 ) -> Dict:
@@ -159,7 +159,7 @@ def ingest_one_slide(
         "virtual_raw_mb": round(virtual_raw_bytes / 1e6, 2),
         "czs_kb": round(czs_out.stat().st_size / 1024.0, 1),
         "cellpack_kb": round(pack_out.stat().st_size / 1024.0, 1),
-        "n_pack_objects": int(pack_info["fovea_3z"].shape[0]),
+        "n_pack_objects": int(pack_info["cell_meta"].shape[0]),
         "n_quarantined_artifacts_in_pack": int(np.sum(pack_info["cell_meta"][:, 8] > 0.5)),
         "adequacy": pack_info["adequacy"],
         "prewipe_registration": reg_info,
